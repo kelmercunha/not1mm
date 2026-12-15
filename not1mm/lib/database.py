@@ -10,7 +10,9 @@ GPL V3
 # DROP TABLE IF EXISTS t1;
 
 import logging
+import shutil
 import sqlite3
+from pathlib import Path
 
 from not1mm.lib.modes import DIGITAL_MODES, normalize_mode, spot_mode_queries
 
@@ -76,10 +78,38 @@ class DataBase:
         self.connect(database)
         self.create_dxlog_table()
         self.update_dxlog_table()
+        self.normalize_logged_modes()
         self.create_contest_table()
         self.create_contest_instance_table()
         self.create_station_table()
         self.create_callhistory_table()
+
+    def normalize_logged_modes(self) -> None:
+        """Convert DXLOG.Mode written before 26.12.13 to the internal vocabulary.
+
+        Logs made by older versions hold the rig's spelling (USB, LSB, CW-R,
+        PKTUSB, ...).  Dupe and multiplier checks now query the internal
+        modes only (SSB, CW, ...), so old QSOs would be invisible to them.
+        The file is copied to ``<name>.antes_modos`` before the first change.
+        """
+        try:
+            cur = self.conn.cursor()
+            cur.execute("select distinct Mode from DXLOG")
+            modes = [r["Mode"] for r in cur.fetchall() if r.get("Mode")]
+            changes = {m: normalize_mode(m) for m in modes}
+            changes = {old: new for old, new in changes.items() if new and new != old}
+            if not changes:
+                return
+            src = Path(str(self.database))
+            backup = src.with_name(src.name + ".antes_modos")
+            if src.exists() and not backup.exists():
+                shutil.copy2(src, backup)
+            for old, new in changes.items():
+                cur.execute("update DXLOG set Mode = ? where Mode = ?", (new, old))
+            self.conn.commit()
+            logger.info("Normalized logged modes: %s", changes)
+        except (sqlite3.Error, OSError) as exception:
+            logger.error("Mode normalization failed: %s", exception)
 
     @staticmethod
     def row_factory(cursor, row):
