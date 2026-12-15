@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?>
+<?xml version='1.0' encoding='utf-8'?>
 <ui version="4.0">
  <class>CheckPartialWindow</class>
  <widget class="QDockWidget" name="CheckPartialWindow">
@@ -26,13 +26,6 @@
       <property name="focusPolicy">
        <enum>Qt::ClickFocus</enum>
       </property>
-      <property name="font">
-       <font>
-        <family>JetBrains Mono</family>
-        <weight>100</weight>
-        <pointsize>12</pointsize>
-       </font>
-      </property>
       <property name="sizeAdjustPolicy">
        <enum>QAbstractScrollArea::AdjustToContents</enum>
       </property>
@@ -57,7 +50,7 @@
         </property>
        </layout>
       </widget>
-     </widget>
+     <property name="font"><font><pointsize>18</pointsize><bold>true</bold></font></property><property name="styleSheet"><string notr="true">font-size: 18pt; font-weight: bold;</string></property></widget>
     </item>
     <item row="1" column="2">
      <widget class="QScrollArea" name="dxcAreaScroll">
@@ -95,7 +88,7 @@
         </property>
        </layout>
       </widget>
-     </widget>
+     <property name="visible"><bool>false</bool></property></widget>
     </item>
     <item row="1" column="0">
      <widget class="QScrollArea" name="qsoAreaScroll">
@@ -133,7 +126,7 @@
         </property>
        </layout>
       </widget>
-     </widget>
+     <property name="visible"><bool>false</bool></property></widget>
     </item>
     <item row="0" column="0">
      <widget class="QLabel" name="logListLabel">
@@ -145,7 +138,7 @@
       <property name="text">
        <string>Log</string>
       </property>
-     </widget>
+     <property name="visible"><bool>false</bool></property></widget>
     </item>
     <item row="0" column="1">
      <widget class="QLabel" name="masterListLabel">
@@ -169,7 +162,7 @@
       <property name="text">
        <string>Telnet</string>
       </property>
-     </widget>
+     <property name="visible"><bool>false</bool></property></widget>
     </item>
    </layout>
   </widget>
@@ -179,6 +172,6 @@
   <tabstop>qsoAreaScroll</tabstop>
   <tabstop>masterAreaScroll</tabstop>
  </tabstops>
- <resources/>
- <connections/>
+ <resources />
+ <connections />
 </ui>

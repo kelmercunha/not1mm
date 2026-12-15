@@ -56,6 +56,22 @@ class ClusterWindow(QDockWidget):
         self.socket.disconnected.connect(self.cluster_disconnected)
         self.socket.errorOccurred.connect(self.cluster_socket_error)
 
+        from PyQt6.QtCore import QTimer
+        QTimer.singleShot(3000, self._auto_connect_cluster)
+
+    def _auto_connect_cluster(self) -> None:
+        """Automatically trigger the cluster Connect button after startup."""
+        from PyQt6.QtWidgets import QPushButton
+        btn = getattr(self, "connectButton", None)
+        if btn is None:
+            for child in self.findChildren(QPushButton):
+                label = child.text().strip().lower()
+                if "connect" in label and "disconnect" not in label:
+                    btn = child
+                    break
+        if btn is not None and btn.isEnabled() and "disconnect" not in btn.text().strip().lower():
+            btn.click()
+
     def append_message(self, message: str) -> None:
         sb = self.clusterOutput.verticalScrollBar()
         # tolerance of 4 px to account for overscroll/elastic scrolling
@@ -112,6 +128,29 @@ class ClusterWindow(QDockWidget):
             self.socket.close()
             self.connected = False
 
+    def _station_spotter_call(self) -> str:
+        p = getattr(self, "parent", None)
+        if p is not None and hasattr(p, "_configured_spotter_call"):
+            c = p._configured_spotter_call()
+            if c:
+                return c
+        st = getattr(p, "station", None)
+        if isinstance(st, dict):
+            c = str(st.get("Call", "") or "").strip().upper()
+            if c:
+                return c
+        for k in ("current_op", "cluster_login"):
+            c = str(self.pref.get(k, "") or "").strip().upper()
+            if c:
+                return c
+        return ""
+
+    def _flush_pending_spot(self) -> None:
+        pend = getattr(self, "_pending_spot", "")
+        if pend:
+            self._pending_spot = ""
+            self.cluster_send(pend)
+
     def cluster_send(self, cmd: str) -> None:
         """Send a command to the cluster."""
         self.append_message(f">>> <b>{cmd}</b>")
@@ -164,10 +203,18 @@ class ClusterWindow(QDockWidget):
                 or "call:" in data.lower()
                 or "callsign:" in data.lower()
             ):
-                login = self.pref.get("cluster_login", "") or self.pref.get(
-                    "current_op", ""
+                login = (
+                    self._station_spotter_call()
+                    or self.pref.get("cluster_login", "")
+                    or self.pref.get("current_op", "")
                 )
+                self._logged_call = str(login).strip().upper()
                 self.cluster_send(login)
+                try:
+                    from PyQt6.QtCore import QTimer
+                    QTimer.singleShot(1500, self._flush_pending_spot)
+                except Exception:
+                    pass
 
             if "password:" in data.lower():
                 self.cluster_send(self.pref.get("cluster_password", ""))
@@ -185,6 +232,10 @@ class ClusterWindow(QDockWidget):
                 else:
                     self.cluster_send("show/wwv 1")
                 logger.debug(f"callsign login acknowledged {data}")
+                _pend = getattr(self, "_pending_spot", "")
+                if _pend:
+                    self._pending_spot = ""
+                    self.cluster_send(_pend)
 
             if "BEACON" in data:
                 pass
@@ -215,10 +266,22 @@ class ClusterWindow(QDockWidget):
 
         if packet.get("cmd", "") == "SPOTDX":
             if "dx" in packet and "freq" in packet:
-                dx = packet.get("dx")
-                freq = packet.get("freq")
-                spotdx = f"dx {dx} {freq}"
-                self.cluster_send(spotdx)
+                dx = str(packet.get("dx", "")).strip().upper()
+                freq_val = f"{float(packet.get('freq', 0)):.1f}"
+                spotter = str(packet.get("spotter", "") or self._station_spotter_call()).strip().upper()
+                spotdx = f"dx {freq_val} {dx}"
+                logged = getattr(self, "_logged_call", "")
+                if not self.isVisible():
+                    self.show()
+                if not self.connected:
+                    self._pending_spot = spotdx
+                    self.cluster_connect()
+                elif spotter and logged and spotter != logged:
+                    self._pending_spot = spotdx
+                    self.close_cluster()
+                    self.cluster_connect()
+                else:
+                    self.cluster_send(spotdx)
 
     def closeEvent(self, _event: QtGui.QCloseEvent) -> None:
         """Triggered when instance closes. Cluster connection stays open."""

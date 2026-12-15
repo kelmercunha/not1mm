@@ -302,6 +302,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # keeps the font the designer shows (the box is recreated, not edited).
         self.fields = Fields(self.horizontalLayout, self.CallSignTextFrame)
         self._sync_callsign_widgets()
+        self._ensure_sp_autospot_checkbox()
         self.tray_icon = None
         if not QSystemTrayIcon.isSystemTrayAvailable():
             print("System tray not available for this system")
@@ -1542,14 +1543,20 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.set_running(False)
                 return
 
+            if msg.get("cmd", "") == "DELETED":
+                self.worked_list = self.database.get_calls_and_bands()
+                self.send_worked_list()
+                self._update_sp_callframe()
             if msg.get("cmd", "") == "GETWORKEDLIST":
                 result = self.database.get_calls_and_bands()
+                self.worked_list = result
                 cmd = {}
                 cmd["cmd"] = "WORKED"
                 cmd["worked"] = result
                 cmd["dupe_type"] = getattr(self.contest, "dupe_type", 2)
                 if self.bandmap_window:
                     self.bandmap_window.msg_from_main(cmd)
+                self._update_sp_callframe()
                 return
 
             if msg.get("cmd", "") == "CHANGECALL":
@@ -1563,6 +1570,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.check_window.msg_from_main(msg)
 
             if msg.get("cmd", "") == "DX" and self.bandmap_window:
+                if not self._spot_allowed_for_contest(msg):
+                    return
                 self.enrich_spot(msg)
                 self.bandmap_window.msg_from_main(msg)
 
@@ -2886,6 +2895,150 @@ class MainWindow(QtWidgets.QMainWindow):
                 indicator.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
                 indicator.setStyleSheet(f"color: {self.text_color.name()};")
 
+    def _update_sp_callframe(self):
+        try:
+            import time
+
+            vfo = self.radio_state.get("vfoa", "")
+            if vfo and hasattr(self, "callsign"):
+                cur_vfo = int(float(vfo))
+                cur_call = self.callsign.text().strip()
+                prev_call = getattr(self, "_sp_tracked_call", "")
+                if not cur_call:
+                    self._sp_tracked_call = ""
+                    self._sp_tracked_vfo = None
+                elif cur_call != prev_call:
+                    self._sp_tracked_call = cur_call
+                    self._sp_tracked_vfo = None
+                    self._sp_arm_at = time.monotonic() + 0.6
+                else:
+                    if self._sp_tracked_vfo is None:
+                        if time.monotonic() >= getattr(
+                            self, "_sp_arm_at", 0.0
+                        ):
+                            self._sp_tracked_vfo = cur_vfo
+                    elif abs(cur_vfo - self._sp_tracked_vfo) >= 200:
+                        self.clearinputs()
+                        self._sp_tracked_call = ""
+                        self._sp_tracked_vfo = None
+
+            lbl = getattr(self, "CallSignTextLabel", None)
+            if lbl is None:
+                return
+            if not hasattr(self, "_orig_callsign_lbl_text"):
+                self._orig_callsign_lbl_text = lbl.text()
+                self._orig_callsign_lbl_style = lbl.styleSheet()
+                pt = lbl.font().pointSize()
+                self._orig_callsign_lbl_pt = pt if pt > 0 else 10
+            if not getattr(lbl, "_sp_click_hooked", False):
+                orig_press = lbl.mousePressEvent
+
+                def _on_sp_lbl_click(ev, _orig=orig_press):
+                    try:
+                        c = getattr(self, "_sp_callframe_call", "")
+                        d = getattr(self, "_sp_callframe_is_dupe", True)
+                        if c and not d:
+                            self.callsign.setText(c)
+                            if hasattr(self, "callsign_changed"):
+                                self.callsign_changed()
+                            self.callsign.setFocus()
+                            self.callsign.activateWindow()
+                            return
+                    except Exception:
+                        pass
+                    if callable(_orig):
+                        _orig(ev)
+
+                lbl.mousePressEvent = _on_sp_lbl_click
+                lbl._sp_click_hooked = True
+
+            sp_btn = getattr(self, "radioButton_sp", None)
+            if not sp_btn or not sp_btn.isChecked() or not vfo:
+                self._sp_callframe_call = ""
+                self._sp_callframe_is_dupe = False
+                if lbl.text() != self._orig_callsign_lbl_text:
+                    lbl.setText(self._orig_callsign_lbl_text)
+                    lbl.setStyleSheet(self._orig_callsign_lbl_style)
+                    lbl.unsetCursor()
+                return
+
+            vfo_khz = float(vfo) / 1000.0
+            bm = getattr(self, "bandmap_window", None)
+            if bm is None:
+                return
+            spots_db = getattr(bm, "spots", None)
+            if spots_db is None or not hasattr(spots_db, "cursor"):
+                for val in vars(bm).values():
+                    if hasattr(val, "cursor") and hasattr(
+                        val, "getspotsinband"
+                    ):
+                        spots_db = val
+                        break
+            if spots_db is None or getattr(spots_db, "cursor", None) is None:
+                return
+
+            spots_db.cursor.execute(
+                "SELECT callsign, IsDupe, band FROM spots "
+                "WHERE ABS(freq - ?) <= 1.2 "
+                "ORDER BY ABS(freq - ?) ASC LIMIT 1",
+                (vfo_khz, vfo_khz),
+            )
+            row = spots_db.cursor.fetchone()
+            if row:
+                try:
+                    call = str(row["callsign"] or "")
+                    spot_band = row["band"]
+                except (TypeError, KeyError, IndexError):
+                    call = str(row[0] or "")
+                    spot_band = row[2] if len(row) > 2 else None
+
+                worked = getattr(self, "worked_list", None) or {}
+                call_up = call.strip().upper()
+                cur_band = get_logged_band(str(vfo))
+                is_dupe = 0
+                if call_up in worked:
+                    b_list = worked.get(call_up) or []
+                    b_set = {str(x) for x in b_list}
+                    dtype = getattr(
+                        getattr(self, "contest", None), "dupe_type", 2
+                    )
+                    if (
+                        dtype == 1
+                        or spot_band in b_list
+                        or str(spot_band) in b_set
+                        or cur_band in b_set
+                    ):
+                        is_dupe = 1
+
+                self._sp_callframe_call = call
+                self._sp_callframe_is_dupe = bool(is_dupe)
+                sz = self._orig_callsign_lbl_pt + 4
+                color = "#ff4d4d" if is_dupe else "#2ecc71"
+                style = (
+                    f"color: {color}; font-weight: bold; font-size: {sz}pt;"
+                )
+                if lbl.text() != call or lbl.styleSheet() != style:
+                    lbl.setText(call)
+                    lbl.setStyleSheet(style)
+                try:
+                    from PyQt6.QtCore import Qt
+
+                    if not is_dupe:
+                        lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+                    else:
+                        lbl.unsetCursor()
+                except Exception:
+                    pass
+            else:
+                self._sp_callframe_call = ""
+                self._sp_callframe_is_dupe = False
+                if lbl.text() != self._orig_callsign_lbl_text:
+                    lbl.setText(self._orig_callsign_lbl_text)
+                    lbl.setStyleSheet(self._orig_callsign_lbl_style)
+                    lbl.unsetCursor()
+        except Exception:
+            pass
+
     def set_band_indicator(self, band: str) -> None:
         """
         Set the band indicator
@@ -3058,6 +3211,52 @@ class MainWindow(QtWidgets.QMainWindow):
             if cmd:
                 self.cluster_window.msg_from_main(cmd)
 
+    def _spot_allowed_for_contest(self, spot: dict) -> bool:
+        """Allow only exact 10m, 15m, and 20m SSB frequency segments."""
+        try:
+            freq = float(spot.get("freq", 0) or 0)
+        except (ValueError, TypeError):
+            return False
+
+        allowed_segments = {
+            "20m": (14100.0, 14350.0),
+            "15m": (21200.0, 21450.0),
+            "10m": (28350.0, 28800.0),
+        }
+
+        band_def = khz2banddef(freq, unknown_band=True)
+        if not band_def or band_def.name not in allowed_segments:
+            return False
+
+        low, high = allowed_segments[band_def.name]
+        if not (low <= freq <= high):
+            return False
+
+        if self.contest is not None:
+            allowed_bands = getattr(self.contest, "Bands", None) or getattr(self.contest, "bands", None)
+            if allowed_bands:
+                matched_band = False
+                for b in allowed_bands:
+                    if isinstance(b, (int, float)) and abs(band_def.band_mhz - float(b)) < 0.01:
+                        matched_band = True
+                        break
+                    if str(b).strip().lower() in (str(band_def.name).lower(), str(band_def.band_mhz).lower()):
+                        matched_band = True
+                        break
+                if not matched_band:
+                    return False
+
+        comment = str(spot.get("comment", "") or "").upper()
+        non_ssb_tags = ("FT8", "FT4", "CW", "RTTY", "PSK", "JS8", "SSTV", "JT65", "JT9", "DIGI", "DATA", "MSK144")
+        if any(tag in comment for tag in non_ssb_tags):
+            return False
+
+        detected_mode = str(spot_mode(spot, "") or "").upper()
+        if detected_mode and detected_mode not in ("SSB", "USB", "LSB", "PHONE"):
+            return False
+
+        return True
+
     def enrich_spot(self, spot: dict) -> None:
         """Tag an arriving cluster spot with its contact_info answers.
 
@@ -3199,7 +3398,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         if event.key() == Qt.Key.Key_F1:
-            if event.modifiers() == Qt.KeyboardModifier.ShiftModifier:
+            if event.modifiers() != Qt.KeyboardModifier.ShiftModifier:
                 self.set_running(True)
                 # self.make_button_blue(self.F1)
                 self.leftdot.show()
@@ -3257,6 +3456,86 @@ class MainWindow(QtWidgets.QMainWindow):
             edit.cursorPositionChanged.connect(self.check_esm)
             edit.textEdited.connect(self.other_2_changed)
             edit.installEventFilter(self)
+
+    def _configured_spotter_call(self) -> str:
+        st = getattr(self, "station", None)
+        if isinstance(st, dict):
+            c = str(st.get("Call", "") or "").strip().upper()
+            if c:
+                return c
+        for k in ("current_op", "cluster_login"):
+            c = str(self.pref.get(k, "") or "").strip().upper()
+            if c:
+                return c
+        return ""
+
+    def _ensure_sp_autospot_checkbox(self):
+        try:
+            from PyQt6.QtCore import Qt
+            from PyQt6.QtWidgets import QCheckBox, QHBoxLayout, QWidget
+
+            frame = getattr(self, "CallSignTextFrame", None)
+            lbl = getattr(self, "CallSignTextLabel", None)
+            if frame is None or lbl is None:
+                return
+
+            st_call = self._configured_spotter_call()
+            tip = (
+                f"Spotar automaticamente QSOs em S&P no Cluster como {st_call}"
+                if st_call
+                else "Spotar automaticamente QSOs em S&P (preencha Call em Station Settings)"
+            )
+
+            chk = getattr(frame, "_sp_autospot_chk", None)
+            if chk is not None:
+                chk.setToolTip(tip)
+                return
+
+            lay = frame.layout()
+            if lay is None:
+                return
+
+            chk = QCheckBox("Spot S&&P", frame)
+            chk.setObjectName("chk_auto_spot_sp")
+            chk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.pref["auto_spot_sp"] = True
+            chk.setChecked(True)
+            chk.setToolTip(tip)
+            f = chk.font()
+            pt = f.pointSize()
+            if pt > 8:
+                f.setPointSize(pt - 1)
+            chk.setFont(f)
+            chk.setStyleSheet("QCheckBox { spacing: 3px; padding: 0px; margin: 0px; }")
+
+            def _on_toggle(checked):
+                self.pref["auto_spot_sp"] = bool(checked)
+                Preferences.save()
+
+            chk.toggled.connect(_on_toggle)
+
+            hdr = QWidget(frame)
+            hdr.setObjectName("sp_callsign_header_row")
+            hlay = QHBoxLayout(hdr)
+            hlay.setContentsMargins(0, 0, 2, 0)
+            hlay.setSpacing(4)
+
+            idx = lay.indexOf(lbl)
+            if idx >= 0:
+                lay.removeWidget(lbl)
+                hlay.addWidget(lbl, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                hlay.addStretch(1)
+                hlay.addWidget(chk, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                lay.insertWidget(idx, hdr)
+            else:
+                hlay.addStretch(1)
+                hlay.addWidget(chk, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                lay.insertWidget(0, hdr)
+
+            frame._sp_autospot_chk = chk
+            self.chk_auto_spot_sp = chk
+        except Exception:
+            pass
 
     def _sync_callsign_widgets(self) -> None:
         """Point the window and the .ui form at the callsign Fields built.
@@ -3617,8 +3896,40 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.database.log_contact(self.contact)
         self.clear_bandmap_mults()
-        if not self.pref["run_state"]:  # in S&P mode, put the contact into the bandmap
+        _is_sp_mode = (
+            self.radioButton_sp.isChecked()
+            if hasattr(self, "radioButton_sp")
+            else (not self.pref.get("run_state", False))
+        )
+        if _is_sp_mode:  # in S&P mode, put the contact into the bandmap
             self.mark_spot(comment=self.current_mode)
+            _chk_sp = getattr(self, "chk_auto_spot_sp", None)
+            _want_spot = (
+                _chk_sp.isChecked()
+                if _chk_sp is not None
+                else bool(self.pref.get("auto_spot_sp", True))
+            )
+            if _want_spot:
+                _st_call = self._configured_spotter_call()
+                _dx_call = str(
+                    self.contact.get("Call", "") or self.callsign.text() or ""
+                ).strip().upper()
+                _raw_freq = self.contact.get("Freq", 0) or (
+                    float(self.radio_state.get("vfoa", 0.0)) / 1000.0
+                )
+                if _dx_call and float(_raw_freq) > 0:
+                    _freq_fmt = f"{float(_raw_freq):.1f}"
+                    if self.cluster_window is None:
+                        self.launch_cluster_window()
+                    if self.cluster_window:
+                        self.cluster_window.msg_from_main(
+                            {
+                                "cmd": "SPOTDX",
+                                "dx": _dx_call,
+                                "freq": _freq_fmt,
+                                "spotter": _st_call,
+                            }
+                        )
 
         # Copy the last contact so it can be sent to the cluster:
         self.previous_contact = dict(self.contact)
@@ -3637,6 +3948,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 logger.warning("%s", err)
         self.worked_list = self.database.get_calls_and_bands()
         self.send_worked_list()
+        self._update_sp_callframe()
         self.clearinputs()
         self.update_rtc_xml()
         cmd = {}
@@ -3824,6 +4136,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.station["Club"] = self.settings_dialog.Club.text()
         self.station["Email"] = self.settings_dialog.Email.text()
         self.database.add_station(self.station)
+        self._ensure_sp_autospot_checkbox()
         if self.rotator_window is not None:
             self.rotator_window.set_mygrid(self.settings_dialog.GridSquare.text())
         self.settings_dialog.close()
@@ -5158,6 +5471,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.radio_state["band"] = band
         self.contact["Band"] = get_logged_band(str(vfo))
         self.set_band_indicator(band)
+        self._update_sp_callframe()
 
         if self.radio_state.get("mode") != mode:
             info_dirty = True

@@ -1,3 +1,6 @@
+import re
+import shutil
+import subprocess
 """
 Not1MM Contest logger
 Email: michael.bridak@gmail.com
@@ -25,29 +28,61 @@ from not1mm.lib.preferences import Preferences
 logger = logging.getLogger(__name__)
 
 
-def has_output_device(sounddevice_name="default") -> bool:
-    """Return True when the selected output audio device is available."""
-    if sd is None:
-        return False
+def _set_loopback_quiet(quiet: bool) -> None:
+    """Silencia/restaura o loopback em software no PipeWire sem estalo de hardware."""
     try:
-        sd.check_output_settings(device=sounddevice_name)
-    except (sd.PortAudioError, ValueError, TypeError):
-        return False
-    return True
+        vol = "0%" if quiet else "130%"
+        mute_flag = "1" if quiet else "0"
+        subprocess.run(
+            ["pactl", "set-source-volume", "alsa_input.usb-0d8c_USB_Sound_Device-00.analog-stereo", vol],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        out = subprocess.check_output(
+            ["pactl", "list", "sink-inputs"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        cur_id = None
+        is_lb = False
+        for line in out.splitlines():
+            m = re.match(r"^Sink Input #(\d+)", line.strip())
+            if m:
+                if cur_id and is_lb:
+                    subprocess.run(
+                        ["pactl", "set-sink-input-mute", cur_id, mute_flag],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                cur_id = m.group(1)
+                is_lb = False
+            elif "loopback" in line.lower():
+                is_lb = True
+        if cur_id and is_lb:
+            subprocess.run(
+                ["pactl", "set-sink-input-mute", cur_id, mute_flag],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    except Exception:
+        pass
 
 
-def resample(data, from_rate: float, to_rate: float):
-    """Linearly resample mono (1-D) or multichannel (2-D) audio to to_rate."""
-    if from_rate == to_rate or len(data) == 0:
-        return data
-    n_out = max(1, round(len(data) * to_rate / from_rate))
-    src = np.arange(len(data))
-    dst = np.linspace(0, len(data) - 1, n_out)
-    if data.ndim == 1:
-        return np.interp(dst, src, data).astype(np.float32)
-    return np.column_stack(
-        [np.interp(dst, src, data[:, ch]) for ch in range(data.shape[1])]
-    ).astype(np.float32)
+def has_output_device(sounddevice_name="default") -> bool:
+    """Return True when a native system audio player is available."""
+    return bool(shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay"))
+
+
+def _resolve_usb_audio_device():
+    """Retorna o índice do dispositivo de saída USB ICUSBAUDIO7D no sounddevice."""
+    try:
+        import sounddevice as sd
+        for idx, dev in enumerate(sd.query_devices()):
+            if dev.get("max_output_channels", 0) > 0 and "ICUSBAUDIO7D" in dev.get("name", ""):
+                return idx
+    except Exception:
+        pass
+    return None
 
 
 class Voice(QObject):
@@ -66,58 +101,49 @@ class Voice(QObject):
         self.pref = Preferences.data()
 
     def run(self):
+        self._proc = None
+        player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
         while True:
             keyed = False
             while len(self.voicings):
-                if not has_output_device(self.sounddevice):
-                    logger.warning("No available output sound device for voice keying.")
-                    self.voicings.clear()
-                    break
                 if not keyed:
+                    _set_loopback_quiet(True)
+                    QThread.msleep(25)
                     self.ptt_on.emit()
                     keyed = True
                 filename = self.voicings.pop(0)
                 self.nonblocking = len(self.voicings)
-                if Path(filename).is_file():
+                if Path(filename).is_file() and player:
                     logger.debug("Voicing: %s", filename)
-                    data, file_rate = sf.read(filename, dtype="float32")
                     try:
-                        sd.default.device = self.sounddevice
-                        # Play at the device's native rate: some host APIs
-                        # (e.g. JACK/PipeWire) reject any other rate.
-                        out_rate = sd.query_devices(self.sounddevice, "output")[
-                            "default_samplerate"
-                        ]
-                        data = resample(data, file_rate, out_rate)
-                        sd.play(data, out_rate, blocking=False)
-                        if self.nonblocking > 0:
-                            sd.wait()
-                        # https://snyk.io/advisor/python/sounddevice/functions/sounddevice.PortAudioError
-                    except sd.PortAudioError as err:
+                        self._proc = subprocess.Popen(
+                            [player, "--target=alsa_output.usb-0d8c_USB_Sound_Device-00.analog-stereo", str(filename)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        while self._proc.poll() is None:
+                            QThread.msleep(40)
+                    except Exception as err:
                         logger.warning("%s", f"{err}")
-            try:
-                while sd.get_stream().active:
-                    QThread.msleep(100)
-            except (RuntimeError, AttributeError):
-                pass
+                    finally:
+                        self._proc = None
             if keyed:
                 self.ptt_off.emit()
-            QThread.msleep(100)
+                QThread.msleep(25)
+                _set_loopback_quiet(False)
+            QThread.msleep(50)
 
     def stop_voice(self) -> None:
         """
-        empty the voicings list and call sd.stop().
-
-
-        Returns
-        -------
-        None
+        empty the voicings list and terminate active audio process.
         """
-        if sd is None:
-            return
         self.voicings.clear()
-        if self.nonblocking == 0:
-            sd.stop()
+        proc = getattr(self, "_proc", None)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
 
     def voice_string(self, the_string: str) -> None:
         """

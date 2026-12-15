@@ -397,6 +397,30 @@ class BandMapScene(QtWidgets.QGraphicsScene):
         self.parent.settings["bandmap_spots_clear_freq"] = action.isChecked()
         Preferences.save()
 
+    def show_only_mults_menu(self, checked):
+        self.parent.settings["bandmap_only_mults"] = bool(checked)
+        if checked:
+            self.parent.settings["bandmap_only_non_mults"] = False
+            self.parent.settings["bandmap_mult_qso"] = False
+        Preferences.save()
+        self.parent.request_update()
+
+    def show_only_non_mults_menu(self, checked):
+        self.parent.settings["bandmap_only_non_mults"] = bool(checked)
+        if checked:
+            self.parent.settings["bandmap_only_mults"] = False
+            self.parent.settings["bandmap_mult_qso"] = False
+        Preferences.save()
+        self.parent.request_update()
+
+    def show_mult_qso_menu(self, checked):
+        self.parent.settings["bandmap_mult_qso"] = bool(checked)
+        if checked:
+            self.parent.settings["bandmap_only_mults"] = False
+            self.parent.settings["bandmap_only_non_mults"] = False
+        Preferences.save()
+        self.parent.request_update()
+
     def contextMenuEvent(self, event):
         menu = QtWidgets.QMenu()
 
@@ -450,6 +474,22 @@ class BandMapScene(QtWidgets.QGraphicsScene):
                 "Delete", lambda: self.parent.spots.delete_spot(callsign, freq)
             )
             menu.addSeparator()
+
+        act_m = menu.addAction("Show Only Multipliers")
+        act_m.setCheckable(True)
+        act_m.setChecked(bool(self.parent.settings.get("bandmap_only_mults", False)))
+        act_m.triggered.connect(self.show_only_mults_menu)
+
+        act_nm = menu.addAction("Show Only Non-Multipliers (Hide Mults & Worked)")
+        act_nm.setCheckable(True)
+        act_nm.setChecked(bool(self.parent.settings.get("bandmap_only_non_mults", False)))
+        act_nm.triggered.connect(self.show_only_non_mults_menu)
+
+        act_mq = menu.addAction("Mult+QSO")
+        act_mq.setCheckable(True)
+        act_mq.setChecked(bool(self.parent.settings.get("bandmap_mult_qso", False)))
+        act_mq.triggered.connect(self.show_mult_qso_menu)
+        menu.addSeparator()
 
         action = menu.addAction(
             "New spots clear frequency",
@@ -539,6 +579,10 @@ class BandMapWindow(QDockWidget):
         self.bandmap_scene.clear()
         self.bandmap_scene.setFocusOnTouch(False)
         self.bandmap_scene.selectionChanged.connect(self.spot_clicked)
+        self.graphicsView.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.graphicsView.customContextMenuRequested.connect(self._open_bandmap_context_menu)
+        self.graphicsView.viewport().setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.graphicsView.viewport().customContextMenuRequested.connect(self._open_bandmap_context_menu)
         self.freq = 0.0
         self.keepRXCenter = False
         self.update_timer = QtCore.QTimer()
@@ -578,7 +622,19 @@ class BandMapWindow(QDockWidget):
             self.drawTXRXMarks(step)
             return
         if packet.get("cmd", "") == "NEXTSPOT" and self.rx_freq:
-            spot = self.spots.get_next_spot(self.rx_freq + 0.001, self.currentBand.end)
+            all_spots = self.spots.getspotsinband(
+                self.currentBand.start, self.currentBand.end
+            ) or []
+            candidates = sorted(
+                (
+                    s
+                    for s in all_spots
+                    if float(s.get("freq", 0.0) or 0.0) > float(self.rx_freq) + 0.05
+                    and self._spot_is_visible(s)
+                ),
+                key=lambda s: float(s.get("freq", 0.0) or 0.0),
+            )
+            spot = candidates[0] if candidates else None
             if spot:
                 cmd = {}
                 cmd["cmd"] = "TUNE"
@@ -587,9 +643,20 @@ class BandMapWindow(QDockWidget):
                 self.message.emit(cmd)
             return
         if packet.get("cmd", "") == "PREVSPOT" and self.rx_freq:
-            spot = self.spots.get_prev_spot(
-                self.rx_freq - 0.001, self.currentBand.start
+            all_spots = self.spots.getspotsinband(
+                self.currentBand.start, self.currentBand.end
+            ) or []
+            candidates = sorted(
+                (
+                    s
+                    for s in all_spots
+                    if float(s.get("freq", 0.0) or 0.0) < float(self.rx_freq) - 0.05
+                    and self._spot_is_visible(s)
+                ),
+                key=lambda s: float(s.get("freq", 0.0) or 0.0),
+                reverse=True,
             )
+            spot = candidates[0] if candidates else None
             if spot:
                 cmd = {}
                 cmd["cmd"] = "TUNE"
@@ -862,6 +929,29 @@ class BandMapWindow(QDockWidget):
             brush = QtGui.QBrush(color)
             currentPolygon.append(self.bandmap_scene.addPolygon(poly, pen, brush))
 
+    def _refresh_bandmap_mults(self):
+        try:
+            mw = getattr(self, "parent", None)
+            if not mw or not getattr(mw, "contest", None): return
+            from not1mm.lib import contact_info
+            b = float(getattr(self.currentBand, "band_mhz", 0.0) or 0.0)
+            if not b: return
+            rm = (getattr(mw, "radio_state", {}) or {}).get("mode", "")
+            ch = False
+            for r in (self.spots.getspotsinband(self.currentBand.start, self.currentBand.end) or []):
+                c = r.get("callsign", "")
+                if not c: continue
+                cmt = r.get("comment", "") or ""
+                m = r.get("mode") or rm
+                for tk in ("FT8", "FT4", "RTTY", "CW"):
+                    if tk in cmt: m = tk; break
+                nf = spot_fields(contact_info.build(mw, mw.contest, c, band=b, mode=m))
+                if int(r.get("IsMultiplier1", 0)) != nf.get("IsMultiplier1", 0) or int(r.get("IsDupe", 0)) != nf.get("IsDupe", 0):
+                    self.spots.cursor.execute("UPDATE spots SET Multiplier1=?,Multiplier2=?,Multiplier3=?,IsMultiplier1=?,IsMultiplier2=?,IsMultiplier3=?,IsDupe=?,IsInvalid=? WHERE callsign=? AND freq=?", (nf.get("Multiplier1",""),nf.get("Multiplier2",""),nf.get("Multiplier3",""),nf.get("IsMultiplier1",0),nf.get("IsMultiplier2",0),nf.get("IsMultiplier3",0),nf.get("IsDupe",0),nf.get("IsInvalid",0),c,r.get("freq")))
+                    ch = True
+            if ch: self.spots.db.commit()
+        except Exception: pass
+
     def update_stations(self):
         """doc"""
         self.update_timer.setInterval(UPDATE_INTERVAL)
@@ -869,6 +959,7 @@ class BandMapWindow(QDockWidget):
             return
         self.clear_all_callsign_from_scene()
         self.spot_aging()
+        self._refresh_bandmap_mults()
         step, _digits = self.determine_step_digits()
 
         result = self.spots.getspotsinband(self.currentBand.start, self.currentBand.end)
@@ -881,6 +972,8 @@ class BandMapWindow(QDockWidget):
             # ⌾ ⦿ 🗼 ⛯ ⊕ ⊞ ⁙ ⁘ ⁕ ⌖ Ⓟ ✦ 🄿 🄿 Ⓢ 🅂 🏔
             min_y = 0.0
             for items in result:
+                if not self._spot_is_visible(items):
+                    continue
                 flag = " @"
                 if "CW" in items.get("comment"):
                     flag = " ○"
@@ -1007,6 +1100,114 @@ class BandMapWindow(QDockWidget):
         """Called when spot aging spinbox is changed."""
         self.agetime = self.clear_spot_olderSpinBox.value()
         self.cluster_expire.emit(str(self.agetime))
+
+
+    def _open_bandmap_context_menu(self, pos):
+        if not hasattr(self, "bandmap_scene") or self.bandmap_scene is None:
+            return
+        scene_pos = self.graphicsView.mapToScene(pos)
+        global_pos = self.graphicsView.viewport().mapToGlobal(pos)
+        menu = QtWidgets.QMenu(self.graphicsView)
+        item = self.bandmap_scene.itemAt(scene_pos, QtGui.QTransform())
+        callsign = item.property("callsign") if isinstance(item, QtWidgets.QGraphicsTextItem) else None
+        if callsign:
+            freq = item.property("freq")
+            comment = item.toolTip() or ""
+            menu.addAction(
+                "Confirm",
+                lambda c=callsign, f=freq, cm=comment: (
+                    self.spots.addspot({"callsign": c, "freq": f, "comment": cm}, True),
+                    self.request_update(),
+                ),
+            )
+            if "MARKED" in comment:
+                menu.addAction(
+                    "Unmark",
+                    lambda c=callsign, f=freq, cm=comment: (
+                        self.spots.addspot({"callsign": c, "freq": f, "comment": cm.replace("MARKED", "")}, True),
+                        self.request_update(),
+                    ),
+                )
+            else:
+                menu.addAction(
+                    "Mark",
+                    lambda c=callsign, f=freq, cm=comment: (
+                        self.spots.markspot({"callsign": c, "freq": f, "comment": cm + " MARKED"}, True),
+                        self.request_update(),
+                    ),
+                )
+            menu.addAction(
+                "Delete",
+                lambda c=callsign, f=freq: (
+                    self.spots.delete_spot(c, f),
+                    self.request_update(),
+                ),
+            )
+            menu.addSeparator()
+        act_m2 = menu.addAction("Show Only Multipliers")
+        act_m2.setCheckable(True)
+        act_m2.setChecked(bool(self.settings.get("bandmap_only_mults", False)))
+        act_m2.triggered.connect(self.bandmap_scene.show_only_mults_menu)
+
+        act_nm2 = menu.addAction("Show Only Non-Multipliers (Hide Mults & Worked)")
+        act_nm2.setCheckable(True)
+        act_nm2.setChecked(bool(self.settings.get("bandmap_only_non_mults", False)))
+        act_nm2.triggered.connect(self.bandmap_scene.show_only_non_mults_menu)
+
+        act_mq2 = menu.addAction("Mult+QSO")
+        act_mq2.setCheckable(True)
+        act_mq2.setChecked(bool(self.settings.get("bandmap_mult_qso", False)))
+        act_mq2.triggered.connect(self.bandmap_scene.show_mult_qso_menu)
+        menu.addSeparator()
+
+        action = menu.addAction(
+            "New spots clear frequency",
+            lambda checked=False: self.bandmap_scene.new_spots_clear_frequency_menu(action),
+        )
+        action.setCheckable(True)
+        action.setChecked(bool(self.settings.get("bandmap_spots_clear_freq", False)))
+        menu.exec(global_pos)
+
+
+    def _spot_is_visible(self, items: dict) -> bool:
+        min_spot_freq = {
+            "20m": 14100.0,
+            "15m": 21200.0,
+            "10m": 28350.0,
+        }.get(getattr(self.currentBand, "name", ""), None)
+        spot_freq = float(items.get("freq", 0.0) or 0.0)
+        if min_spot_freq is not None and spot_freq < min_spot_freq:
+            return False
+        spot_call = items.get("callsign", "")
+        _wk = self._is_spot_worked(spot_call)
+        _is_mult = is_new_mult_spot(items)
+        if self.settings.get("bandmap_only_mults", False) and (not _is_mult or _wk):
+            return False
+        if self.settings.get("bandmap_only_non_mults", False) and (_is_mult or _wk):
+            return False
+        if self.settings.get("bandmap_mult_qso", False) and _wk:
+            return False
+        return True
+
+    def _is_spot_worked(self, callsign: str) -> bool:
+        if not callsign or callsign not in self.worked_list:
+            return False
+        call_bandlist = self.worked_list.get(callsign) or []
+        return self.dupe_type == 1 or self.currentBand.band_mhz in call_bandlist
+
+    def _is_cq_freq_spot(self, freq: float) -> bool:
+        try:
+            rx = getattr(self, "rx_freq", None)
+            if rx is None or freq is None:
+                return False
+            return abs(float(freq) - float(rx)) <= 1.5
+        except Exception:
+            return False
+
+    def _set_bandmap_view_filter(self, mode: str) -> None:
+        self.settings["bandmap_view_filter"] = mode
+        Preferences.save()
+        self.request_update()
 
     def showContextMenu(self) -> None:
         """doc string for the linter"""
