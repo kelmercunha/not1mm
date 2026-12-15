@@ -1,3 +1,4 @@
+import os
 import re
 import shutil
 import subprocess
@@ -28,24 +29,55 @@ from not1mm.lib.preferences import Preferences
 logger = logging.getLogger(__name__)
 
 
-def _set_loopback_quiet(quiet: bool) -> None:
-    """Silencia/restaura o loopback em software no PipeWire sem estalo de hardware."""
+# Placa que leva o audio ao radio (entrada DATA traseira do FT-891) e o
+# microfone do headset.  Podem ser trocados pelas variaveis de ambiente
+# NOT1MM_VOICE_SINK e NOT1MM_MIC_SOURCE.
+VOICE_SINK = os.environ.get(
+    "NOT1MM_VOICE_SINK",
+    "alsa_output.usb-C-Media_Electronics_Inc._USB_PnP_Sound_Device-00.analog-stereo-output",
+)
+MIC_SOURCE = os.environ.get(
+    "NOT1MM_MIC_SOURCE", "alsa_input.usb-0d8c_USB_Sound_Device-00.analog-stereo"
+)
+_mic_was_muted = None
+
+
+def _source_muted(name: str):
     try:
-        vol = "0%" if quiet else "130%"
-        mute_flag = "1" if quiet else "0"
-        subprocess.run(
-            ["pactl", "set-source-volume", "alsa_input.usb-0d8c_USB_Sound_Device-00.analog-stereo", vol],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        out = subprocess.check_output(
+            ["pactl", "get-source-mute", name], text=True, stderr=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
         )
+        return "yes" in out.lower()
+    except Exception:
+        return None
+
+
+def _set_loopback_quiet(quiet: bool) -> None:
+    """Cala o microfone e o loopback (mic -> radio) enquanto o voice keyer toca.
+
+    Usa mute em vez de volume, para devolver o microfone exatamente como estava.
+    """
+    global _mic_was_muted
+    try:
+        if quiet:
+            _mic_was_muted = _source_muted(MIC_SOURCE)
+            subprocess.run(["pactl", "set-source-mute", MIC_SOURCE, "1"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif _mic_was_muted is not None:
+            subprocess.run(["pactl", "set-source-mute", MIC_SOURCE,
+                            "1" if _mic_was_muted else "0"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        mute_flag = "1" if quiet else "0"
         out = subprocess.check_output(
             ["pactl", "list", "sink-inputs"],
             text=True,
             stderr=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
         )
         cur_id = None
         is_lb = False
-        for line in out.splitlines():
+        for line in out.splitlines() + ["Sink Input #0"]:
             m = re.match(r"^Sink Input #(\d+)", line.strip())
             if m:
                 if cur_id and is_lb:
@@ -58,14 +90,18 @@ def _set_loopback_quiet(quiet: bool) -> None:
                 is_lb = False
             elif "loopback" in line.lower():
                 is_lb = True
-        if cur_id and is_lb:
-            subprocess.run(
-                ["pactl", "set-sink-input-mute", cur_id, mute_flag],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
     except Exception:
         pass
+
+
+def _player_cmd(player: str, filename: str) -> list:
+    """Linha de comando para tocar o arquivo na placa do radio."""
+    name = Path(player).name
+    if name == "pw-play":
+        return [player, f"--target={VOICE_SINK}", filename]
+    if name == "paplay":
+        return [player, f"--device={VOICE_SINK}", filename]
+    return [player, filename]
 
 
 def has_output_device(sounddevice_name="default") -> bool:
@@ -118,7 +154,7 @@ class Voice(QObject):
                     logger.debug("Voicing: %s", filename)
                     try:
                         self._proc = subprocess.Popen(
-                            [player, "--target=alsa_output.usb-0d8c_USB_Sound_Device-00.analog-stereo", str(filename)],
+                            _player_cmd(player, str(filename)),
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                         )
