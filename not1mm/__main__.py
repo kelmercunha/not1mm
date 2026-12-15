@@ -11,16 +11,17 @@ import locale
 import logging
 import os
 import queue
+import signal
 import socket
 import sys
 import time
 import typing
 import uuid
+from dataclasses import replace
 from json import loads
 from json.decoder import JSONDecodeError
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from shutil import copyfile
 
 import notctyparser
 
@@ -47,6 +48,7 @@ from PyQt6.QtCore import (
     QSettings,
     Qt,
     QThread,
+    pyqtSlot,
 )
 from PyQt6.QtGui import (
     QCloseEvent,
@@ -70,7 +72,7 @@ from PyQt6.QtWidgets import (
 
 import not1mm.actions
 from not1mm import fsutils
-from not1mm.bandmap import BandMapWindow, spot_fields
+from not1mm.bandmap import BandMapWindow
 from not1mm.chat import ChatWindow
 from not1mm.checkwindow import CheckWindow
 from not1mm.clusterwindow import ClusterWindow
@@ -86,7 +88,7 @@ from not1mm.lib.contest import (
 )
 from not1mm.lib.cwinterface import CW
 from not1mm.lib.database import DataBase
-from not1mm.lib.edit_macro import EditMacro
+from not1mm.lib.edit_macro import Macros
 from not1mm.lib.edit_rove import Rove
 from not1mm.lib.edit_station import EditStation
 from not1mm.lib.fields import Fields, binding_contexts
@@ -99,7 +101,6 @@ from not1mm.lib.ham_utility import (
     fakefreq,
     get_logged_band,
     getband,
-    khz2banddef,
     reciprocal,
 )
 from not1mm.lib.i18n import (
@@ -108,12 +109,14 @@ from not1mm.lib.i18n import (
     load_ui,
     retranslate_all,
 )
+from not1mm.lib.modes import adif_mode_pair, normalize_mode
 from not1mm.lib.multicast import Multicast
 from not1mm.lib.n1mm import N1MM
 from not1mm.lib.new_contest import NewContest
 from not1mm.lib.preferences import Preferences
 from not1mm.lib.select_contest import SelectContest
 from not1mm.lib.settings import Settings
+from not1mm.lib.spots import Spots
 from not1mm.lib.super_check_partial import SCP
 from not1mm.lib.version import __version__
 from not1mm.lib.versiontest import VersionTest
@@ -130,24 +133,6 @@ from not1mm.zone_tracker import ZoneWindow
 
 poll_time = datetime.datetime.now(tz=datetime.UTC)
 
-# A cluster comment names the mode when the spot is not a phone spot; the
-# rig's own mode is the fallback, so a dupe check by band+mode still works.
-_SPOT_MODE_TOKENS = (
-    ("FT8", "FT8"),
-    ("FT4", "FT4"),
-    ("RTTY", "RTTY"),
-    ("CW", "CW"),
-)
-
-
-def spot_mode(spot: dict, radio_mode: str) -> str:
-    """The mode to dupe-check a cluster spot against."""
-    comment = spot.get("comment", "") or ""
-    for token, mode in _SPOT_MODE_TOKENS:
-        if token in comment:
-            return mode
-    return spot.get("mode", "") or radio_mode
-
 
 class MainWindow(QtWidgets.QMainWindow):
     """
@@ -158,24 +143,20 @@ class MainWindow(QtWidgets.QMainWindow):
     contact: typing.ClassVar = {}
     contest = None
     contest_settings: typing.ClassVar = {}
-    contact_is_dupe = False
     pref: typing.ClassVar = {}
     station: typing.ClassVar = {}
     spaceweather = ""
     current_mode = ""
     cw = None
     run_state = False
-    fkeys: typing.ClassVar = {}
     about_dialog = None
     settings_dialog = None
-    edit_macro_dialog = None
     edit_keys_dialog = None
     contest_dialog = None
     configuration_dialog = None
     dbname = fsutils.USER_DATA_PATH, "/ham.db"
     radio_state: typing.ClassVar = {}
     band_memory_key: typing.ClassVar = {}
-    worked_list: typing.ClassVar = {}
     cw_entry_visible = False
     last_focus = None
     oldtext = ""
@@ -191,6 +172,8 @@ class MainWindow(QtWidgets.QMainWindow):
     sandpfreq = 0
     # The radio poll can read cq_freq before __init__ sets it.
     cq_freq = None
+    # Call of the bandmap spot near the VFO, space on empty callsign takes it.
+    spot_near = ""
     current_sn = None
     # Starts false and is set true when runtime output-device checks succeed.
     voice_output_available = False
@@ -313,6 +296,22 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             self.tray_icon.setVisible(True)
 
+        self.fkey_widgets = {
+            "F1": self.F1,
+            "F2": self.F2,
+            "F3": self.F3,
+            "F4": self.F4,
+            "F5": self.F5,
+            "F6": self.F6,
+            "F7": self.F7,
+            "F8": self.F8,
+            "F9": self.F9,
+            "F10": self.F10,
+            "F11": self.F11,
+            "F12": self.F12,
+        }
+        self.macros = Macros(self)
+
         if sys.platform == "darwin":
             QApplication.setStyle("Fusion")
             def_font_size = 13
@@ -320,18 +319,8 @@ class MainWindow(QtWidgets.QMainWindow):
             QApplication.instance().setFont(
                 QFont(self.fontfamily, 12, QFont.Weight.Thin)
             )
-            self.F1.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F2.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F3.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F4.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F5.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F6.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F7.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F8.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F9.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F10.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F11.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
-            self.F12.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
+            for fkey in self.fkey_widgets.values():
+                fkey.setFont(QFont(self.fontfamily, def_font_size, QFont.Weight.Thin))
             self.radioButton_run.setFont(
                 QFont(self.fontfamily, def_font_size, QFont.Weight.Thin)
             )
@@ -396,7 +385,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ft8.set_callback(None)
         self.mscp = SCP(fsutils.APP_DATA_PATH)
         self.next_field = self.fields.last_edit()
-        self.set_dupe_indicator("")
+        self._show_contact_status(None)
 
         self.cw_speed.valueChanged.connect(self.cwspeed_spinbox_changed)
 
@@ -446,7 +435,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.actionNew_Database.triggered.connect(self.new_database)
         self.actionOpen_Database.triggered.connect(self.open_database)
 
-        self.actionEdit_Macros.triggered.connect(self.edit_macros)
+        self.actionEdit_Macros.triggered.connect(self.macros.edit_macro_file)
 
         self.actionAbout.triggered.connect(self.show_about_dialog)
         self.actionHotKeys.triggered.connect(
@@ -486,45 +475,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log_it.clicked.connect(self.save_contact)
         self.wipe.clicked.connect(self.clearinputs)
         self.esc_stop.clicked.connect(self.stop_all)
-        self.mark.clicked.connect(lambda: self.mark_spot(f"{self.current_mode} MARKED"))
+        self.mark.clicked.connect(
+            lambda: self.mark_spot(self.current_mode, marked=True)
+        )
         self.spot_it.clicked.connect(self.spot_dx)
 
-        self.F1.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F1.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F1))
-        self.F1.clicked.connect(lambda x: self.process_function_key(self.F1))
-        self.F2.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F2.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F2))
-        self.F2.clicked.connect(lambda x: self.process_function_key(self.F2))
-        self.F3.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F3.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F3))
-        self.F3.clicked.connect(lambda x: self.process_function_key(self.F3))
-        self.F4.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F4.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F4))
-        self.F4.clicked.connect(lambda x: self.process_function_key(self.F4))
-        self.F5.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F5.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F5))
-        self.F5.clicked.connect(lambda x: self.process_function_key(self.F5))
-        self.F6.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F6.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F6))
-        self.F6.clicked.connect(lambda x: self.process_function_key(self.F6))
-        self.F7.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F7.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F7))
-        self.F7.clicked.connect(lambda x: self.process_function_key(self.F7))
-        self.F8.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F8.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F8))
-        self.F8.clicked.connect(lambda x: self.process_function_key(self.F8))
-        self.F9.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F9.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F9))
-        self.F9.clicked.connect(lambda x: self.process_function_key(self.F9))
-        self.F10.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F10.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F10))
-        self.F10.clicked.connect(lambda x: self.process_function_key(self.F10))
-        self.F11.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F11.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F11))
-        self.F11.clicked.connect(lambda x: self.process_function_key(self.F11))
-        self.F12.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.F12.customContextMenuRequested.connect(lambda x: self.edit_macro(self.F12))
-        self.F12.clicked.connect(lambda x: self.process_function_key(self.F12))
+        for fkey in self.fkey_widgets.values():
+            fkey.clicked.connect(self.process_function_key)
+            fkey.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+            fkey.customContextMenuRequested.connect(
+                lambda _pos, key=fkey: self.macros.edit(key)
+            )
 
         self.cw_band_160.mousePressEvent = lambda x: self.change_to_band_and_mode(
             "160m", "CW"
@@ -906,6 +867,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.station = self.database.fetch_station()
             if self.station is None:
                 self.station = {}
+        self.station_info = {}
+        self.refresh_station_info()
         if self.rotator_window is not None:
             self.rotator_window.set_mygrid(self.station.get("GridSquare", ""))
         self.contact = self.database.empty_contact.copy()
@@ -931,14 +894,18 @@ class MainWindow(QtWidgets.QMainWindow):
             | QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable
         )
 
+        self.show_splash_msg("Setting up spots.")
+        self.spots = Spots(self)
+        self.spots.changed.connect(self._update_sp_callframe)
+        self.spots.start_aging()
+
         self.show_splash_msg("Setting up BandMapWindow.")
-        self.bandmap_window = BandMapWindow(self.actionBandmap)
+        self.bandmap_window = BandMapWindow(self.actionBandmap, self.spots)
         self.bandmap_window.setObjectName("bandmap-window")
         if os.environ.get("WAYLAND_DISPLAY") and old_Qt is True:
             self.bandmap_window.setFeatures(dockfeatures)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.bandmap_window)
         self.bandmap_window.hide()
-        self.bandmap_window.cluster_expire.connect(self.cluster_expire_updated)
         self.bandmap_window.message.connect(self.dockwidget_message)
         self.bandmap_window.bandmapwindow_closed.connect(self.launch_bandmap_window)
 
@@ -1040,7 +1007,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log_window.logwindow_closed.connect(self.launch_log_window)
 
         self.show_splash_msg("Setting up ClusterWindow.")
-        self.cluster_window = ClusterWindow(self.actionCluster, parent=self)
+        self.cluster_window = ClusterWindow(
+            self.actionCluster, parent=self, spots=self.spots
+        )
         self.cluster_window.setObjectName("cluster-window")
         if os.environ.get("WAYLAND_DISPLAY") and old_Qt is True:
             self.cluster_window.setFeatures(dockfeatures)
@@ -1053,7 +1022,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.show_splash_msg("Loading contest.")
         self.load_contest()
         self.show_splash_msg("Reading macros.")
-        self.read_macros()
+        self.macros.read()
         self.setup_language_menu()
 
         self.show_splash_msg("Restoring window states.")
@@ -1321,7 +1290,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
                     if json_data.get("subject") == "ISDUPE":
                         # TODO
-                        self.contact_is_dupe = bool(json_data.get("isdupe", False))
+                        info = getattr(self, "_contact_info", None)
+                        if info is not None:
+                            self._contact_info = replace(
+                                info,
+                                is_dupe=bool(json_data.get("isdupe", False)),
+                            )
                         self._show_contact_status(getattr(self, "_contact_info", None))
 
                     if json_data.get("subject") == "POST":
@@ -1503,6 +1477,7 @@ class MainWindow(QtWidgets.QMainWindow):
             # TODO
             if msg.get("cmd", "") in ["CONTACTCHANGED", "DELETE", "DELETED"]:
                 self.recalculate_mults()
+                self.spots.refresh()
                 if self.statistics_window:
                     self.statistics_window.msg_from_main(msg)
                 if self.dxcc_window:
@@ -1543,20 +1518,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.set_running(False)
                 return
 
-            if msg.get("cmd", "") == "DELETED":
-                self.worked_list = self.database.get_calls_and_bands()
-                self.send_worked_list()
-                self._update_sp_callframe()
-            if msg.get("cmd", "") == "GETWORKEDLIST":
-                result = self.database.get_calls_and_bands()
-                self.worked_list = result
-                cmd = {}
-                cmd["cmd"] = "WORKED"
-                cmd["worked"] = result
-                cmd["dupe_type"] = getattr(self.contest, "dupe_type", 2)
-                if self.bandmap_window:
-                    self.bandmap_window.msg_from_main(cmd)
-                self._update_sp_callframe()
+            if msg.get("cmd", "") == "SPOTNEAR":
+                # Show the spot near the VFO as gray hint, a dupe with "~".
+                self.spot_near = msg.get("call", "")
+                hint = "~" + self.spot_near if msg.get("dupe") else self.spot_near
+                self.callsign.setPlaceholderText(hint)
                 return
 
             if msg.get("cmd", "") == "CHANGECALL":
@@ -1568,12 +1534,6 @@ class MainWindow(QtWidgets.QMainWindow):
             if msg.get("cmd", "") == "CHECKSPOTS" and self.check_window:
                 msg["call"] = self.callsign.text()
                 self.check_window.msg_from_main(msg)
-
-            if msg.get("cmd", "") == "DX" and self.bandmap_window:
-                if not self._spot_allowed_for_contest(msg):
-                    return
-                self.enrich_spot(msg)
-                self.bandmap_window.msg_from_main(msg)
 
             # '{"cmd": "LOOKUP_RESPONSE", "station": "fredo", "result": {"call": "K6GTE", "aliases": "KM6HQI", "dxcc": "291", "nickname": "Mike", "fname": "Michael C", "name": "Bridak", "addr1": "2854 W Bridgeport Ave", "addr2": "Anaheim", "state": "CA", "zip": "92804", "country": "United States", "lat": "33.825460", "lon": "-117.987510", "grid": "DM13at", "county": "Orange", "ccode": "271", "fips": "06059", "land": "United States", "efdate": "2021-01-13", "expdate": "2027-11-07", "class": "G", "codes": "HVIE", "email": "michael.bridak@gmail.com", "u_views": "3049", "bio": "7232", "biodate": "2023-04-10 17:56:55", "image": "https://cdn-xml.qrz.com/e/k6gte/qsl.png", "imageinfo": "285:545:99376", "moddate": "2021-04-08 21:41:07", "MSA": "5945", "AreaCode": "714", "TimeZone": "Pacific", "GMTOffset": "-8", "DST": "Y", "eqsl": "0", "mqsl": "1", "cqzone": "3", "ituzone": "6", "born": "1967", "lotw": "1", "user": "K6GTE", "geoloc": "geocode", "name_fmt": "Michael C \\"Mike\\" Bridak"}}'
 
@@ -1629,11 +1589,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 # cmd["source"] = match.group(7)
                 self.spaceweather = f"SFI: {msg.get('sfi', '')} A: {msg.get('aindex', '')} K: {msg.get('kindex', '')}"
                 self.set_window_title()
-
-    def cluster_expire_updated(self, number: str) -> None:
-        """signal from bandmap"""
-        self.pref["cluster_expire"] = int(number)
-        Preferences.save()
 
     def fldigi_qso(self, result: str) -> None:
         """
@@ -1900,6 +1855,15 @@ class MainWindow(QtWidgets.QMainWindow):
         except (RuntimeError, AttributeError):
             ...
 
+        try:
+            if self.voice_thread.isRunning():
+                self.voice_process.stop_voice()
+                self.voice_process.time_to_quit = True
+                self.voice_thread.quit()
+                self.voice_thread.wait(1000)
+        except (RuntimeError, AttributeError):
+            ...
+
         # Fix #746
         vfo_rig: typing.Any | None = getattr(self.vfo_window, "rig_control", None)
         close: typing.Any | None = getattr(vfo_rig, "close", None)
@@ -2071,7 +2035,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.pref.get("language", "en_US") != self.previous_language:
             install_language(app, self.pref.get("language", "en_US"))
             retranslate_all()
-            self.read_macros()
+            self.macros.read()
             for key, action in self.language_actions.items():
                 action.setChecked(key == self.pref.get("language", "en_US"))
 
@@ -2103,6 +2067,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.station = self.database.fetch_station()
             if self.station is None:
                 self.station = {}
+            self.refresh_station_info()
             if self.rotator_window is not None:
                 self.rotator_window.set_mygrid(self.station.get("GridSquare", ""))
             self.make_op_dir()
@@ -2148,6 +2113,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.station = self.database.fetch_station()
             if self.station is None:
                 self.station = {}
+            self.refresh_station_info()
             if self.rotator_window is not None:
                 self.rotator_window.set_mygrid(self.station.get("GridSquare", ""))
             if self.station.get("Call", "") == "":
@@ -2256,8 +2222,6 @@ class MainWindow(QtWidgets.QMainWindow):
         Preferences.save()
         logger.debug("Selected contest: %s", f"{contest}")
         self.load_contest()
-        self.worked_list = self.database.get_calls_and_bands()
-        self.send_worked_list()
 
     def refill_dropdown(self, target, source) -> None:
         """
@@ -2535,6 +2499,9 @@ class MainWindow(QtWidgets.QMainWindow):
                             if self.rig_control:
                                 self.rig_control.set_mode(self.radio_state.get("mode"))
                         self.update_rtc_xml()
+                        spots = getattr(self, "spots", None)
+                        if spots is not None:
+                            spots.refresh()
                 except ModuleNotFoundError:
                     self.pref["contest"] = 1
                     self.show_message_box("Contest not found")
@@ -2598,7 +2565,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     cmd["COLUMNS"] = self.contest.columns
                     if self.log_window:
                         self.log_window.msg_from_main(cmd)
-            self.read_macros()
+            self.macros.read()
 
     def check_for_new_cty(self) -> None:
         """
@@ -2896,6 +2863,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 indicator.setStyleSheet(f"color: {self.text_color.name()};")
 
     def _update_sp_callframe(self):
+        """S&P: show the spot on the VFO above the callsign box.
+
+        Green when it can be worked (click to fill the callsign), red when it
+        is a dupe.  Also clears the inputs when the VFO moves 200 Hz or more
+        away from where a typed callsign was entered.
+        """
         try:
             import time
 
@@ -2911,21 +2884,20 @@ class MainWindow(QtWidgets.QMainWindow):
                     self._sp_tracked_call = cur_call
                     self._sp_tracked_vfo = None
                     self._sp_arm_at = time.monotonic() + 0.6
-                else:
-                    if self._sp_tracked_vfo is None:
-                        if time.monotonic() >= getattr(
-                            self, "_sp_arm_at", 0.0
-                        ):
-                            self._sp_tracked_vfo = cur_vfo
-                    elif abs(cur_vfo - self._sp_tracked_vfo) >= 200:
-                        self.clearinputs()
-                        self._sp_tracked_call = ""
-                        self._sp_tracked_vfo = None
+                elif self._sp_tracked_vfo is None:
+                    if time.monotonic() >= getattr(self, "_sp_arm_at", 0.0):
+                        self._sp_tracked_vfo = cur_vfo
+                elif abs(cur_vfo - self._sp_tracked_vfo) >= 200:
+                    self.clearinputs()
+                    self._sp_tracked_call = ""
+                    self._sp_tracked_vfo = None
 
             lbl = getattr(self, "CallSignTextLabel", None)
             if lbl is None:
                 return
-            if not hasattr(self, "_orig_callsign_lbl_text"):
+            if getattr(self, "_sp_lbl_obj", None) is not lbl:
+                # The label is recreated when the entry row is rebuilt.
+                self._sp_lbl_obj = lbl
                 self._orig_callsign_lbl_text = lbl.text()
                 self._orig_callsign_lbl_style = lbl.styleSheet()
                 pt = lbl.font().pointSize()
@@ -2939,8 +2911,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         d = getattr(self, "_sp_callframe_is_dupe", True)
                         if c and not d:
                             self.callsign.setText(c)
-                            if hasattr(self, "callsign_changed"):
-                                self.callsign_changed()
+                            self.callsign_changed()
                             self.callsign.setFocus()
                             self.callsign.activateWindow()
                             return
@@ -2952,92 +2923,100 @@ class MainWindow(QtWidgets.QMainWindow):
                 lbl.mousePressEvent = _on_sp_lbl_click
                 lbl._sp_click_hooked = True
 
-            sp_btn = getattr(self, "radioButton_sp", None)
-            if not sp_btn or not sp_btn.isChecked() or not vfo:
+            def _restore_label():
                 self._sp_callframe_call = ""
                 self._sp_callframe_is_dupe = False
                 if lbl.text() != self._orig_callsign_lbl_text:
                     lbl.setText(self._orig_callsign_lbl_text)
                     lbl.setStyleSheet(self._orig_callsign_lbl_style)
                     lbl.unsetCursor()
+
+            sp_btn = getattr(self, "radioButton_sp", None)
+            spots = getattr(self, "spots", None)
+            if not sp_btn or not sp_btn.isChecked() or not vfo or spots is None:
+                _restore_label()
                 return
 
             vfo_khz = float(vfo) / 1000.0
-            bm = getattr(self, "bandmap_window", None)
-            if bm is None:
-                return
-            spots_db = getattr(bm, "spots", None)
-            if spots_db is None or not hasattr(spots_db, "cursor"):
-                for val in vars(bm).values():
-                    if hasattr(val, "cursor") and hasattr(
-                        val, "getspotsinband"
-                    ):
-                        spots_db = val
-                        break
-            if spots_db is None or getattr(spots_db, "cursor", None) is None:
-                return
-
-            spots_db.cursor.execute(
-                "SELECT callsign, IsDupe, band FROM spots "
-                "WHERE ABS(freq - ?) <= 1.2 "
-                "ORDER BY ABS(freq - ?) ASC LIMIT 1",
-                (vfo_khz, vfo_khz),
+            spot = min(
+                spots.getspotsinband(vfo_khz - 1.2, vfo_khz + 1.2) or [],
+                key=lambda s: abs(float(s.get("freq", 0.0)) - vfo_khz),
+                default=None,
             )
-            row = spots_db.cursor.fetchone()
-            if row:
-                try:
-                    call = str(row["callsign"] or "")
-                    spot_band = row["band"]
-                except (TypeError, KeyError, IndexError):
-                    call = str(row[0] or "")
-                    spot_band = row[2] if len(row) > 2 else None
+            if not spot or not spot.get("callsign"):
+                _restore_label()
+                return
 
-                worked = getattr(self, "worked_list", None) or {}
-                call_up = call.strip().upper()
-                cur_band = get_logged_band(str(vfo))
-                is_dupe = 0
-                if call_up in worked:
-                    b_list = worked.get(call_up) or []
-                    b_set = {str(x) for x in b_list}
-                    dtype = getattr(
-                        getattr(self, "contest", None), "dupe_type", 2
-                    )
-                    if (
-                        dtype == 1
-                        or spot_band in b_list
-                        or str(spot_band) in b_set
-                        or cur_band in b_set
-                    ):
-                        is_dupe = 1
-
-                self._sp_callframe_call = call
-                self._sp_callframe_is_dupe = bool(is_dupe)
-                sz = self._orig_callsign_lbl_pt + 4
-                color = "#ff4d4d" if is_dupe else "#2ecc71"
-                style = (
-                    f"color: {color}; font-weight: bold; font-size: {sz}pt;"
-                )
-                if lbl.text() != call or lbl.styleSheet() != style:
-                    lbl.setText(call)
-                    lbl.setStyleSheet(style)
-                try:
-                    from PyQt6.QtCore import Qt
-
-                    if not is_dupe:
-                        lbl.setCursor(Qt.CursorShape.PointingHandCursor)
-                    else:
-                        lbl.unsetCursor()
-                except Exception:
-                    pass
+            call = str(spot.get("callsign", ""))
+            is_dupe = bool(spot.get("IsDupe"))
+            self._sp_callframe_call = call
+            self._sp_callframe_is_dupe = is_dupe
+            sz = self._orig_callsign_lbl_pt + 4
+            color = "#ff4d4d" if is_dupe else "#2ecc71"
+            style = f"color: {color}; font-weight: bold; font-size: {sz}pt;"
+            if lbl.text() != call or lbl.styleSheet() != style:
+                lbl.setText(call)
+                lbl.setStyleSheet(style)
+            if is_dupe:
+                lbl.unsetCursor()
             else:
-                self._sp_callframe_call = ""
-                self._sp_callframe_is_dupe = False
-                if lbl.text() != self._orig_callsign_lbl_text:
-                    lbl.setText(self._orig_callsign_lbl_text)
-                    lbl.setStyleSheet(self._orig_callsign_lbl_style)
-                    lbl.unsetCursor()
-        except Exception:
-            pass
+                lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        except Exception as err:
+            logger.debug("sp callframe: %s", err)
+
+    def _spot_allowed_for_contest(self, spot: dict) -> bool:
+        """Allow only exact 10m, 15m, and 20m SSB frequency segments."""
+        from not1mm.lib.ham_utility import khz2banddef
+        from not1mm.lib.spots import spot_mode
+
+        try:
+            freq = float(spot.get("freq", 0) or 0)
+        except (ValueError, TypeError):
+            return False
+
+        allowed_segments = {
+            "20m": (14100.0, 14350.0),
+            "15m": (21200.0, 21450.0),
+            "10m": (28350.0, 28800.0),
+        }
+
+        band_def = khz2banddef(freq, unknown_band=True)
+        if not band_def or band_def.name not in allowed_segments:
+            return False
+
+        low, high = allowed_segments[band_def.name]
+        if not (low <= freq <= high):
+            return False
+
+        if self.contest is not None:
+            allowed_bands = getattr(self.contest, "Bands", None) or getattr(
+                self.contest, "bands", None
+            )
+            if allowed_bands:
+                matched_band = False
+                for b in allowed_bands:
+                    if isinstance(b, (int, float)) and abs(band_def.band_mhz - float(b)) < 0.01:
+                        matched_band = True
+                        break
+                    if str(b).strip().lower() in (
+                        str(band_def.name).lower(),
+                        str(band_def.band_mhz).lower(),
+                    ):
+                        matched_band = True
+                        break
+                if not matched_band:
+                    return False
+
+        comment = str(spot.get("comment", "") or "").upper()
+        non_ssb_tags = ("FT8", "FT4", "CW", "RTTY", "PSK", "JS8", "SSTV", "JT65", "JT9", "DIGI", "DATA", "MSK144")
+        if any(tag in comment for tag in non_ssb_tags):
+            return False
+
+        detected_mode = str(spot_mode(spot, "") or "").upper()
+        if detected_mode and detected_mode not in ("SSB", "USB", "LSB", "PHONE"):
+            return False
+
+        return True
 
     def set_band_indicator(self, band: str) -> None:
         """
@@ -3085,6 +3064,26 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._shutdown()
         _event.accept()
+
+    def refresh_station_info(self) -> None:
+        """Combine the station row with its cty.dat entry, once.
+
+        The station editor fills the entity and both zones as the operator
+        types their own call, so the saved row lacks only the primary prefix
+        and the continent.  The scoring rules read this instead of asking the
+        country file about the operator for every contact.
+
+        A contest may cache what it derives from the station row (WAG's
+        ``is_german``, the continent a points rule asks about), and the
+        bandmap's spots were scored against the old station, so the contest
+        and the spots are set up again whenever the station changes.
+        """
+        self.station_info = contact_info.station_facts(self.cty_lookup, self.station)
+        if self.contest is not None:
+            self.contest.init_contest()
+            spots = getattr(self, "spots", None)
+            if spots is not None:
+                spots.refresh()
 
     def cty_lookup(self, callsign: str) -> dict:
         """Lookup callsign in cty.dat file.
@@ -3172,26 +3171,20 @@ class MainWindow(QtWidgets.QMainWindow):
         if not freq or int(freq) == self.cq_freq:
             return
         self.cq_freq = int(freq)
-        if self.bandmap_window:
-            cmd = {}
-            cmd["cmd"] = "MARKDX"
-            cmd["dx"] = "CQ"
-            cmd["freq"] = float(self.cq_freq / 1000)
-            cmd["comment"] = f"CQ {self.current_mode} MARKED"
-            self.bandmap_window.msg_from_main(cmd)
+        self.spots.mark(
+            "CQ",
+            float(self.cq_freq / 1000),
+            f"CQ {self.current_mode}",
+            marked=True,
+            replace=True,
+        )
 
-    def mark_spot(self, comment="") -> None:
-        """Send a command to the bandmap window to mark the current call."""
+    def mark_spot(self, comment="", marked=False) -> None:
+        """Mark the current call in the spots store."""
         freq = self.radio_state.get("vfoa")
         dx = self.callsign.text()
         if freq and dx:
-            cmd = {}
-            cmd["cmd"] = "MARKDX"
-            cmd["dx"] = dx
-            cmd["freq"] = float(int(freq) / 1000)
-            cmd["comment"] = comment
-            if self.bandmap_window:
-                self.bandmap_window.msg_from_main(cmd)
+            self.spots.mark(dx, float(int(freq) / 1000), comment, marked=marked)
 
     def spot_dx(self) -> None:
         """Build a SPOTDX command and send it to the cluster window."""
@@ -3210,83 +3203,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 cmd = None
             if cmd:
                 self.cluster_window.msg_from_main(cmd)
-
-    def _spot_allowed_for_contest(self, spot: dict) -> bool:
-        """Allow only exact 10m, 15m, and 20m SSB frequency segments."""
-        try:
-            freq = float(spot.get("freq", 0) or 0)
-        except (ValueError, TypeError):
-            return False
-
-        allowed_segments = {
-            "20m": (14100.0, 14350.0),
-            "15m": (21200.0, 21450.0),
-            "10m": (28350.0, 28800.0),
-        }
-
-        band_def = khz2banddef(freq, unknown_band=True)
-        if not band_def or band_def.name not in allowed_segments:
-            return False
-
-        low, high = allowed_segments[band_def.name]
-        if not (low <= freq <= high):
-            return False
-
-        if self.contest is not None:
-            allowed_bands = getattr(self.contest, "Bands", None) or getattr(self.contest, "bands", None)
-            if allowed_bands:
-                matched_band = False
-                for b in allowed_bands:
-                    if isinstance(b, (int, float)) and abs(band_def.band_mhz - float(b)) < 0.01:
-                        matched_band = True
-                        break
-                    if str(b).strip().lower() in (str(band_def.name).lower(), str(band_def.band_mhz).lower()):
-                        matched_band = True
-                        break
-                if not matched_band:
-                    return False
-
-        comment = str(spot.get("comment", "") or "").upper()
-        non_ssb_tags = ("FT8", "FT4", "CW", "RTTY", "PSK", "JS8", "SSTV", "JT65", "JT9", "DIGI", "DATA", "MSK144")
-        if any(tag in comment for tag in non_ssb_tags):
-            return False
-
-        detected_mode = str(spot_mode(spot, "") or "").upper()
-        if detected_mode and detected_mode not in ("SSB", "USB", "LSB", "PHONE"):
-            return False
-
-        return True
-
-    def enrich_spot(self, spot: dict) -> None:
-        """Tag an arriving cluster spot with its contact_info answers.
-
-        The bandmap colours a spot that is a new multiplier; the contest's
-        contact_info() answers that from the call alone.  The band and mode
-        used for the lookup come from the spot's frequency and comment.
-        """
-        if self.contest is None or not self.bandmap_window:
-            return
-        # msg_from_main drops the spot when the bandmap is not active, so do
-        # not pay for the lookup in that case.
-        if not self.bandmap_window.active:
-            return
-        band = khz2banddef(spot.get("freq", 0), unknown_band=True).band_mhz
-        mode = spot_mode(spot, self.radio_state.get("mode", ""))
-        info = contact_info.build(
-            self, self.contest, spot.get("dx", ""), band=band, mode=mode
-        )
-        spot.update(spot_fields(info))
-
-    def clear_bandmap_mults(self) -> None:
-        """Un-green bandmap spots the contact just logged has worked.
-
-        Uses the logged contact, not the last lookup, so an exchange-derived
-        multiplier is the value that was actually written to the log.
-        """
-        if self.contest is None or not self.bandmap_window:
-            return
-        values = [mult.value for mult in self.contest.contact_mults(self.contact)]
-        self.bandmap_window.clear_multipliers(self.contact.get("Band", 0.0), values)
 
     def get_sn(self) -> None:
         """Generate a serial number."""
@@ -3471,7 +3387,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _ensure_sp_autospot_checkbox(self):
         try:
-            from PyQt6.QtCore import Qt
             from PyQt6.QtWidgets import QCheckBox, QHBoxLayout, QWidget
 
             frame = getattr(self, "CallSignTextFrame", None)
@@ -3534,8 +3449,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
             frame._sp_autospot_chk = chk
             self.chk_auto_spot_sp = chk
-        except Exception:
-            pass
+        except Exception as err:
+            logger.debug("sp autospot checkbox: %s", err)
 
     def _sync_callsign_widgets(self) -> None:
         """Point the window and the .ui form at the callsign Fields built.
@@ -3557,6 +3472,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def after_fields_rebuilt(self) -> None:
         """Finish a rebuild: rewire, and re-apply what lives outside the row."""
         self._sync_callsign_widgets()
+        self._ensure_sp_autospot_checkbox()
         self.wire_fields()
         # The widget the ESM state machine last saw has just been deleted.
         self.current_widget_object = None
@@ -3645,27 +3561,6 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.setWindowTitle(line)
 
-    def send_worked_list(self) -> None:
-        """
-        Send message containing worked contacts and bands
-
-        Parameters
-        ----------
-        None
-
-        Returns
-        -------
-        None
-        """
-
-        cmd = {}
-        cmd["cmd"] = "WORKED"
-        cmd["worked"] = self.worked_list
-        cmd["dupe_type"] = getattr(self.contest, "dupe_type", 2)
-        logger.debug("%s", f"{cmd}")
-        if self.bandmap_window:
-            self.bandmap_window.msg_from_main(cmd)
-
     def clearinputs(self) -> None:
         """
         Clears the text input fields and sets focus to callsign field.
@@ -3680,9 +3575,8 @@ class MainWindow(QtWidgets.QMainWindow):
         """
 
         self.contact = self.database.empty_contact.copy()
-        self.contact_is_dupe = False
         self._contact_info = None
-        self.set_dupe_indicator("")
+        self._show_contact_status(None)
         self.heading_distance.setText("")
         self.history_info.setText("")
         self.dx_entity.setText("")
@@ -3780,37 +3674,16 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.contact["TS"] = datetime.datetime.now(datetime.UTC).isoformat(" ")[:19]
         self.contact["Call"] = self.callsign.text()
-        if self.contact.get("Mode") not in (
-            "CONTESTI",
-            "DOMINO",
-            "FSQ",
-            "FT8",
-            "FT4",
-            "HELL",
-            "IFKP",
-            "RTTY",
-            "PSK",
-            "PSK31",
-            "FSK441",
-            "MFSK",
-            "MSK144",
-            "MT63",
-            "OLIVIA",
-            "JS8",
-            "JT65",
-            "JT9",
-            "Q65",
-            "SCAMP",
-            "THOR",
-            "THRB",
-        ):
+        mode = normalize_mode(self.contact.get("Mode", ""))
+        if mode not in ("FT8", "FT4", "PSK", "RTTY", "DIGI"):
             self.contact["Freq"] = round(
                 float(self.radio_state.get("vfoa", 0.0)) / 1000, 2
             )
             self.contact["QSXFreq"] = round(
                 float(self.radio_state.get("vfoa", 0.0)) / 1000, 2
             )
-            self.contact["Mode"] = self.radio_state.get("mode", "")
+            mode = normalize_mode(self.radio_state.get("mode", ""))
+        self.contact["Mode"] = mode
         self.contact["Freq"] = round(float(self.radio_state.get("vfoa", 0.0)) / 1000, 2)
         self.contact["QSXFreq"] = round(
             float(self.radio_state.get("vfoa", 0.0)) / 1000, 2
@@ -3833,7 +3706,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.contact["IsOriginal"] = 1
         self.contact["ID"] = uuid.uuid4().hex
         self.contest.set_contact_vars()
-        self.contact["Points"] = self.contest.points()
+        self.contact["Mode"] = normalize_mode(self.contact.get("Mode", ""))
+        # TODO: take this from contact_info.build(contact=self.contact) once a
+        # supplied contact carries the country facts a rule reads.
+        self.contact["Points"] = (
+            0 if self.is_dupe else self.contest.points(self.contact)
+        )
         debug_output = f"{self.contact}"
         logger.debug(debug_output)
 
@@ -3848,7 +3726,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.n1mm.contact_info["txfreq"] = self.n1mm.contact_info["rxfreq"] = (
                     self.n1mm.radio_info["Freq"]
                 )
-                self.n1mm.contact_info["mode"] = self.contact["Mode"]
+                self.n1mm.contact_info["mode"] = adif_mode_pair(self.contact["Mode"])[0]
                 self.n1mm.contact_info["contestname"] = self.contact[
                     "ContestName"
                 ].replace("-", "")
@@ -3895,7 +3773,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.n1mm.send_contact_info()
 
         self.database.log_contact(self.contact)
-        self.clear_bandmap_mults()
+        self.spots.contact_logged(self.contest, self.contact)
         _is_sp_mode = (
             self.radioButton_sp.isChecked()
             if hasattr(self, "radioButton_sp")
@@ -3946,9 +3824,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.server_channel.send_as_json(self.contact)
             except OSError as err:
                 logger.warning("%s", err)
-        self.worked_list = self.database.get_calls_and_bands()
-        self.send_worked_list()
-        self._update_sp_callframe()
         self.clearinputs()
         self.update_rtc_xml()
         cmd = {}
@@ -4137,6 +4012,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.station["Email"] = self.settings_dialog.Email.text()
         self.database.add_station(self.station)
         self._ensure_sp_autospot_checkbox()
+        self.refresh_station_info()
         if self.rotator_window is not None:
             self.rotator_window.set_mygrid(self.settings_dialog.GridSquare.text())
         self.settings_dialog.close()
@@ -4148,80 +4024,6 @@ class MainWindow(QtWidgets.QMainWindow):
         contest_count = self.database.fetch_all_contests()
         if len(contest_count) == 0:
             self.new_contest_dialog()
-
-    def edit_macro(self, function_key: str) -> None:
-        """
-        Show edit macro dialog for function key.
-
-        Parameters
-        ----------
-        function_key : str
-        Function key to edit.
-
-        Returns
-        -------
-        None
-        """
-
-        self.edit_macro_dialog = EditMacro(function_key, fsutils.APP_DATA_PATH)
-
-        if self.current_palette:
-            self.edit_macro_dialog.setPalette(self.current_palette)
-
-        self.edit_macro_dialog.accepted.connect(self.edited_macro)
-        self.edit_macro_dialog.open()
-
-    def edited_macro(self) -> None:
-        """
-        Save edited macro to database.
-
-        Parameters
-        ----------
-        None
-
-        Returns
-        -------
-        None
-        """
-
-        self.edit_macro_dialog.function_key.setText(
-            self.edit_macro_dialog.macro_label.text()
-        )
-        self.edit_macro_dialog.function_key.setToolTip(
-            self.edit_macro_dialog.the_macro.text()
-        )
-        self.edit_macro_dialog.close()
-
-        if self.radioButton_run.isChecked():
-            rm = "R"
-        else:
-            rm = "S"
-
-        _, _, new_label = self.edit_macro_dialog.macro_label.text().partition(":")
-        fkey, _, old_label = self.edit_macro_dialog.old_label.partition(":")
-
-        new_label = new_label.strip()
-        old_label = old_label.strip()
-
-        old_string = self.edit_macro_dialog.old_macro
-        new_string = f"{self.edit_macro_dialog.the_macro.text()}"
-
-        macro_file = str(self.get_macro_filename())
-
-        try:
-            with open(macro_file, "r") as file:
-                content = file.read()
-            # Perform the replacement
-            new_content = content.replace(
-                f"{rm}|{fkey}|{old_label}|{old_string}",
-                f"{rm}|{fkey}|{new_label}|{new_string}",
-            )
-
-            # Write the modified content back to the file
-            with open(macro_file, "w") as file:
-                file.write(new_content)
-        except OSError as e:
-            logger.error(f"Failed to update macro file: {macro_file}. Error: {e}")
 
     def format_serial(self, serial: str, cut: bool = True) -> str:
         """
@@ -4351,7 +4153,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.save_contact()
         if "{MARK}" in macro:
             macro = macro.replace("{MARK}", "")
-            self.mark_spot(comment=f"{self.current_mode} MARKED")
+            self.mark_spot(comment=self.current_mode, marked=True)
         if "{SPOT}" in macro:
             macro = macro.replace("{SPOT}", "")
             self.spot_dx()
@@ -4449,16 +4251,21 @@ class MainWindow(QtWidgets.QMainWindow):
             # app.processEvents()
             self.rig_control.ptt_off()
 
+    @pyqtSlot()
     def process_function_key(
-        self, function_key: QPushButton, rttysendrx: bool = True
+        self, function_key: QPushButton = None, rttysendrx: bool = True
     ) -> None:
         """
-        Called when a function key is clicked.
+        Called when a function key is clicked. This is marked @pyqtSlot() so
+        when invoked via `fkey.clicked.connect(self.process_function_key)`, it
+        does *not* get "clicked" passed and function_key=None doesn't get
+        overwritten.
 
         Parameters
         ----------
         function_key : QPushButton
         Function key to process.
+        When None, the originating button is determined by self.sender().
 
         rttysendrx : bool
         Should a '^r' be appended.
@@ -4467,6 +4274,9 @@ class MainWindow(QtWidgets.QMainWindow):
         -------
         None
         """
+
+        if function_key is None:
+            function_key = self.sender()
 
         logger.debug("Function Key: %s", function_key.text())
         if function_key is self.F1 and self.pref["run_state"]:
@@ -4539,7 +4349,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         self.pref["run_state"] = self.radioButton_run.isChecked()
         Preferences.save()
-        self.read_macros()
+        self.macros.read()
         self.check_esm()
 
     def apply_preferences(self) -> None:
@@ -4743,37 +4553,33 @@ class MainWindow(QtWidgets.QMainWindow):
                 if band_to_show in _indicator:
                     _indicator[band_to_show].show()
 
-        fkey_dict = {
-            "F1": self.F1,
-            "F2": self.F2,
-            "F3": self.F3,
-            "F4": self.F4,
-            "F5": self.F5,
-            "F6": self.F6,
-            "F7": self.F7,
-            "F8": self.F8,
-            "F9": self.F9,
-            "F10": self.F10,
-            "F11": self.F11,
-            "F12": self.F12,
-            "DISABLED": None,
-        }
-
         self.use_call_history = self.pref.get("use_call_history", False)
         if self.use_call_history:
             self.history_info.show()
         else:
             self.history_info.hide()
         self.use_esm = self.pref.get("use_esm", False)
-        self.esm_dict["CQ"] = fkey_dict.get(self.pref.get("esm_cq", "DISABLED"))
-        self.esm_dict["EXCH"] = fkey_dict.get(self.pref.get("esm_exch", "DISABLED"))
-        self.esm_dict["QRZ"] = fkey_dict.get(self.pref.get("esm_qrz", "DISABLED"))
-        self.esm_dict["AGN"] = fkey_dict.get(self.pref.get("esm_agn", "DISABLED"))
-        self.esm_dict["HISCALL"] = fkey_dict.get(
-            self.pref.get("esm_hiscall", "DISABLED")
+        self.esm_dict["CQ"] = self.fkey_widgets.get(
+            self.pref.get("esm_cq", "DISABLED"), None
         )
-        self.esm_dict["MYCALL"] = fkey_dict.get(self.pref.get("esm_mycall", "DISABLED"))
-        self.esm_dict["QSOB4"] = fkey_dict.get(self.pref.get("esm_qsob4", "DISABLED"))
+        self.esm_dict["EXCH"] = self.fkey_widgets.get(
+            self.pref.get("esm_exch", "DISABLED"), None
+        )
+        self.esm_dict["QRZ"] = self.fkey_widgets.get(
+            self.pref.get("esm_qrz", "DISABLED"), None
+        )
+        self.esm_dict["AGN"] = self.fkey_widgets.get(
+            self.pref.get("esm_agn", "DISABLED"), None
+        )
+        self.esm_dict["HISCALL"] = self.fkey_widgets.get(
+            self.pref.get("esm_hiscall", "DISABLED"), None
+        )
+        self.esm_dict["MYCALL"] = self.fkey_widgets.get(
+            self.pref.get("esm_mycall", "DISABLED"), None
+        )
+        self.esm_dict["QSOB4"] = self.fkey_widgets.get(
+            self.pref.get("esm_qsob4", "DISABLED"), None
+        )
 
         self.update_rtc_xml()
 
@@ -4836,20 +4642,7 @@ class MainWindow(QtWidgets.QMainWindow):
         is_phone_mode = self._is_phone_mode()
         hide_for_missing_audio = is_phone_mode and not self.voice_output_available
 
-        for function_key in (
-            self.F1,
-            self.F2,
-            self.F3,
-            self.F4,
-            self.F5,
-            self.F6,
-            self.F7,
-            self.F8,
-            self.F9,
-            self.F10,
-            self.F11,
-            self.F12,
-        ):
+        for function_key in self.fkey_widgets.values():
             function_key.setEnabled(not hide_for_missing_audio)
 
         if self.pref.get("cw_macros") and not hide_for_missing_audio:
@@ -4940,8 +4733,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def callsign_changed(self) -> None:
         """
         Called when text in the callsign field has changed.
-        Strip out any spaces and set the text.
-        Check if the field contains a command.
+        Upper-case it, strip out any spaces, and update the dupe state.
+
+        Commands and lookups run when the operator ends the call with SPACE
+        or leaves the field, see callsign_command() and callsign_commit().
 
         Parameters
         ----------
@@ -4976,9 +4771,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if stripped_text:
             self.check_callsign(stripped_text)
         else:
-            self.contact_is_dupe = False
             self._contact_info = None
-            self.set_dupe_indicator("")
+            self._show_contact_status(None)
         if (
             self.contest
             and self.use_call_history
@@ -4990,11 +4784,14 @@ class MainWindow(QtWidgets.QMainWindow):
         """Run the callsign that was just typed, ended by a SPACE.
 
         The callsign box doubles as a command line: a mode, a frequency, or
-        one of the "OPON"/"ROVE"/"HELP" commands.  Anything else is a call,
-        and that just steps into the first exchange field -- looking it up is
-        the focus handler's business, see callsign_commit().
+        one of the "OPON"/"ROVE"/"HELP" commands.  An empty box first takes
+        the spot near the VFO.  Anything else is a call, and that just steps
+        into the first exchange field -- looking it up is the focus handler's
+        business, see callsign_commit().
         """
         stripped_text = self.callsign.text().upper().strip()
+        if not stripped_text and self.grab_spot():
+            stripped_text = self.callsign.text().upper().strip()
         if stripped_text in ["CW", "RTTY", "SSB", "FM", "AM", "LSB", "USB"]:
             self.change_mode(stripped_text)
             return
@@ -5037,6 +4834,28 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.contest:
             if self.use_call_history and hasattr(self.contest, "check_call_history"):
                 self.contest.check_call_history()
+
+    def grab_spot(self) -> bool:
+        """
+        Put the call of the spot near the VFO in the empty callsign field.
+
+        Parameters
+        ----------
+        None
+
+        Returns
+        -------
+        bool
+        True if the call was put in the field.
+        """
+        # Do not take the CQ marker as a call.
+        if self.spot_near and self.spot_near != "CQ" and not self.callsign.text():
+            cmd = {}
+            cmd["cmd"] = "CHANGECALL"
+            cmd["call"] = self.spot_near
+            self.dockwidget_message(cmd)
+            return True
+        return False
 
     def change_freq(self, stripped_text: str) -> None:
         """
@@ -5107,7 +4926,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.set_band_indicator(band)
             self.set_window_title()
             self.clearinputs()
-            self.read_macros()
+            self.macros.read()
             return
         if mode in (
             "DIGI-U",
@@ -5129,7 +4948,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.set_band_indicator(band)
             self.set_window_title()
             self.clearinputs()
-            self.read_macros()
+            self.macros.read()
             return
         if mode in ("FM", "NFM"):
             self.radio_state["mode"] = "FM"
@@ -5140,7 +4959,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.set_band_indicator(band)
             self.set_window_title()
             self.clearinputs()
-            self.read_macros()
+            self.macros.read()
             return
         if mode == "SSB":
             if intended_freq:
@@ -5162,7 +4981,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.set_band_indicator(band)
             self.set_window_title()
             self.clearinputs()
-            self.read_macros()
+            self.macros.read()
             return
         if mode in ["AM", "FM", "LSB", "USB"]:
             if self.rig_control:
@@ -5174,18 +4993,20 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.set_band_indicator(band)
             self.set_window_title()
             self.clearinputs()
-            self.read_macros()
+            self.macros.read()
 
-    def set_dupe_indicator(
-        self, text: str, is_invalid: bool = False, is_mult: bool = False
-    ) -> None:
-        """Show the dupe/invalid/mult status without moving the layout."""
-        if is_invalid:
-            stylesheet = "color: red;"
-        elif is_mult:
-            stylesheet = "color: green;"
-        else:
-            stylesheet = ""
+    @property
+    def is_dupe(self) -> bool:
+        """Whether the call in the entry window is a dupe right now.
+
+        The answer lives in the last :class:`ContactInfo`; the call field, the
+        ESM logic and the logger read it from here.
+        """
+        info = getattr(self, "_contact_info", None)
+        return bool(info.is_dupe) if info is not None else False
+
+    def set_dupe_indicator(self, text: str, stylesheet: str = "") -> None:
+        """Show the dupe/invalid/mult status."""
         self.dupe_indicator.setText(text)
         self.dupe_indicator.setStyleSheet(stylesheet)
         self.callsign.setStyleSheet(stylesheet)
@@ -5195,23 +5016,23 @@ class MainWindow(QtWidgets.QMainWindow):
         if info is None:
             self.set_dupe_indicator("")
             return
+
+        message, style = "", ""
         if info.is_invalid:
-            self.set_dupe_indicator(info.status or "Invalid", is_invalid=True)
-            return
-        if self.contact_is_dupe:
-            self.set_dupe_indicator(info.status or "Dupe", is_invalid=True)
-            return
-        new_mults = [str(mult.value) for mult in info.mults if mult.is_new]
-        if not new_mults:
-            self.set_dupe_indicator("")
-            return
-        if len(new_mults) >= 3:
-            prefix = "Triple Mult"
-        elif len(new_mults) == 2:
-            prefix = "Double Mult"
+            message, style = "Invalid", "color: red;"
+        elif info.is_dupe:
+            message, style = "Dupe", "color: red;"
         else:
-            prefix = "New Mult"
-        self.set_dupe_indicator(f"{prefix}: {', '.join(new_mults)}", is_mult=True)
+            new_mults = [str(mult.value) for mult in info.mults if mult.is_new]
+            if new_mults:
+                if len(new_mults) >= 3:
+                    prefix, style = "Triple Mult", "color: rgb(234, 118, 203);"
+                elif len(new_mults) == 2:
+                    prefix, style = "Double Mult", "color: rgb(254, 100, 11);"
+                else:
+                    prefix, style = "New Mult", "color: green;"
+                message = f"{prefix}: {', '.join(new_mults)}"
+        self.set_dupe_indicator(info.reason or message, style)
 
     def check_callsign(self, callsign: str) -> None:
         """
@@ -5242,7 +5063,6 @@ class MainWindow(QtWidgets.QMainWindow):
             mode=mode,
         )
         self._contact_info = info
-        self.contact_is_dupe = info.is_dupe
 
         self.fields.apply_prefill(info.prefill, info.mismatched)
 
@@ -5308,7 +5128,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.current_mode = "CW"
                 if self.contest and self.contest.name != "QSO_PARTY_SN":
                     self.set_rst("599")
-                    self.read_macros()
+                    self.macros.read()
                     if (
                         self.contest.name == "ICWC Medium Speed Test"
                         and self.callsign.text()
@@ -5322,7 +5142,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.current_mode = "FM"
                 if self.contest and self.contest.name != "QSO_PARTY_SN":
                     self.set_rst("59")
-                self.read_macros()
+                self.macros.read()
                 self.show_CW_macros()
             return
         if mode in ("LSB", "USB", "SSB", "AM"):
@@ -5330,7 +5150,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.current_mode = "SSB"
                 if self.contest and self.contest.name != "QSO_PARTY_SN":
                     self.set_rst("59")
-                self.read_macros()
+                self.macros.read()
                 self.show_CW_macros()
             return
 
@@ -5356,7 +5176,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.current_mode = "RTTY"
             if self.contest and self.contest.name != "QSO_PARTY_SN":
                 self.set_rst("599")
-            self.read_macros()
+            self.macros.read()
             self.show_CW_macros()
 
     # TODO
@@ -5552,157 +5372,6 @@ class MainWindow(QtWidgets.QMainWindow):
             except TypeError as err:
                 logger.debug(f"{err=} {vfo=} {the_dict=}")
 
-    def get_macro_filename(self) -> str:
-        """
-        Have not1mm check in USER_DATA_PATH for the existence of a folder with the contests name.
-        If it exists, check to see if a cw/ssb/rtty macro files exists within it and load them before
-        falling back to the default ones.
-        If user selects menu option to edit the current macro file, make the previous checks, if the
-        specific one does not exist, copy the default to the contest directory and edit that copy.
-        """
-
-        if self.radio_state.get("mode") in ("CW", "CW-U", "CW-L", "CW-R", "CWR"):
-            macro_file = "cwmacros.txt"
-        elif self.radio_state.get("mode") in (
-            "RTTY",
-            "RTTY-R",
-            "LSB-D",
-            "USB-D",
-            "AM-D",
-            "FM-D",
-            "DIGI-U",
-            "DIGI-L",
-            "RTTYR",
-            "PKTLSB",
-            "PKTUSB",
-            "FSK",
-        ):
-            macro_file = "rttymacros.txt"
-        else:
-            macro_file = "ssbmacros.txt"
-
-        # poll_radio() can ask for macros before a contest is loaded.
-        basename = getattr(self.contest, "BaseName", None)
-        if not basename:
-            return ""
-        contest_dir = fsutils.USER_DATA_PATH / basename
-
-        if not contest_dir.exists():
-            os.mkdir(contest_dir)
-
-        if not (fsutils.USER_DATA_PATH / macro_file).exists():
-            try:
-                copyfile(
-                    fsutils.APP_DATA_PATH / macro_file,
-                    fsutils.USER_DATA_PATH / macro_file,
-                )
-            except OSError as err:
-                logger.critical(f"Error {err} copying macro file.")
-                self.show_message_box(
-                    f"Error {err} copying macro file.", blocking=False
-                )
-
-        if not (contest_dir / macro_file).exists():
-            try:
-                copyfile(
-                    fsutils.USER_DATA_PATH / macro_file,
-                    contest_dir / macro_file,
-                )
-            except OSError as err:
-                logger.critical(f"Error {err} copying macro file.")
-                self.show_message_box(
-                    f"Error {err} copying macro file.", blocking=False
-                )
-
-        return contest_dir / macro_file
-
-    def edit_macros(self) -> None:
-        """
-        Calls the default text editor to edit the CW macro file.
-
-        Parameters
-        ----------
-        None
-
-        Returns
-        -------
-        None
-        """
-
-        macro_file = self.get_macro_filename()
-
-        try:
-            fsutils.openFileWithOS(macro_file)
-        except (FileNotFoundError, PermissionError, OSError) as err:
-            logger.critical(f"Could not open file {macro_file} {err}")
-            self.show_message_box(
-                f"Could not open file {macro_file} {err}", blocking=False
-            )
-        self.read_macros()
-
-    def read_macros(self) -> None:
-        """
-        Reads in the CW macros, firsts it checks to see if the file exists. If it does not,
-        and this has been packaged with pyinstaller it will copy the default file from the
-        temp directory this is running from... In theory.
-        """
-
-        macro_file = self.get_macro_filename()
-        if not macro_file:
-            return
-        try:
-            with open(macro_file, "r", encoding="utf-8") as file_descriptor:
-                for line in file_descriptor:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    if line.startswith("#"):
-                        continue
-                    mode, fkey, buttonname, cwtext = line.split("|")
-                    if mode.strip().upper() == "R" and self.pref.get("run_state"):
-                        self.fkeys[fkey.strip()] = (buttonname.strip(), cwtext.strip())
-                    if mode.strip().upper() != "R" and not self.pref.get("run_state"):
-                        self.fkeys[fkey.strip()] = (buttonname.strip(), cwtext.strip())
-        except (OSError, ValueError) as err:
-            logger.info("read_cw_macros: %s", err)
-        keys = self.fkeys.keys()
-        if "F1" in keys:
-            self.F1.setText(f"F1: {self.fkeys['F1'][0]}")
-            self.F1.setToolTip(self.fkeys["F1"][1])
-        if "F2" in keys:
-            self.F2.setText(f"F2: {self.fkeys['F2'][0]}")
-            self.F2.setToolTip(self.fkeys["F2"][1])
-        if "F3" in keys:
-            self.F3.setText(f"F3: {self.fkeys['F3'][0]}")
-            self.F3.setToolTip(self.fkeys["F3"][1])
-        if "F4" in keys:
-            self.F4.setText(f"F4: {self.fkeys['F4'][0]}")
-            self.F4.setToolTip(self.fkeys["F4"][1])
-        if "F5" in keys:
-            self.F5.setText(f"F5: {self.fkeys['F5'][0]}")
-            self.F5.setToolTip(self.fkeys["F5"][1])
-        if "F6" in keys:
-            self.F6.setText(f"F6: {self.fkeys['F6'][0]}")
-            self.F6.setToolTip(self.fkeys["F6"][1])
-        if "F7" in keys:
-            self.F7.setText(f"F7: {self.fkeys['F7'][0]}")
-            self.F7.setToolTip(self.fkeys["F7"][1])
-        if "F8" in keys:
-            self.F8.setText(f"F8: {self.fkeys['F8'][0]}")
-            self.F8.setToolTip(self.fkeys["F8"][1])
-        if "F9" in keys:
-            self.F9.setText(f"F9: {self.fkeys['F9'][0]}")
-            self.F9.setToolTip(self.fkeys["F9"][1])
-        if "F10" in keys:
-            self.F10.setText(f"F10: {self.fkeys['F10'][0]}")
-            self.F10.setToolTip(self.fkeys["F10"][1])
-        if "F11" in keys:
-            self.F11.setText(f"F11: {self.fkeys['F11'][0]}")
-            self.F11.setToolTip(self.fkeys["F11"][1])
-        if "F12" in keys:
-            self.F12.setText(f"F12: {self.fkeys['F12'][0]}")
-            self.F12.setToolTip(self.fkeys["F12"][1])
-
     def setup_language_menu(self) -> None:
         """Populate the Language menu with one checkable action per language."""
         self.language_actions = {}
@@ -5728,7 +5397,7 @@ class MainWindow(QtWidgets.QMainWindow):
         Preferences.save()
         install_language(app, code)
         retranslate_all()
-        self.read_macros()
+        self.macros.read()
         self.retranslate_contest_labels()
         for key, action in self.language_actions.items():
             action.setChecked(key == code)
@@ -5888,6 +5557,21 @@ def run() -> None:
     window.callsign.setFocus()
     splash.finish(window)
     window.show()
+
+    # Ctrl-C (and SIGTERM) must not raise inside a Qt slot: PyQt turns an
+    # unhandled exception in a slot into qFatal(), which aborts the process
+    # before closeEvent()/_shutdown() can run.  Queue the normal close, and
+    # tick a no-op timer so the interpreter services the Python handler while
+    # Qt is idle.
+    def close_on_signal(*_args) -> None:
+        QtCore.QTimer.singleShot(0, window.close)
+
+    signal.signal(signal.SIGINT, close_on_signal)
+    signal.signal(signal.SIGTERM, close_on_signal)
+    signal_timer = QtCore.QTimer(window)
+    signal_timer.timeout.connect(lambda: None)
+    signal_timer.start(200)
+
     logger.debug(
         f"\nResolved OS file system paths:\nAPP_DATA_PATH {fsutils.APP_DATA_PATH}\nMODULE_PATH {fsutils.MODULE_PATH}\nUSER_DATA_PATH {fsutils.USER_DATA_PATH}\nCONFIG_PATH {fsutils.CONFIG_PATH}\nLOG_FILE {fsutils.LOG_FILE}"
     )

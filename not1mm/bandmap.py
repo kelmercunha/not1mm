@@ -8,9 +8,6 @@ Purpose: Onscreen widget to show realtime spots from an AR cluster.
 """
 
 import logging
-import platform
-import sqlite3
-from datetime import UTC, datetime
 from decimal import Decimal
 
 from PyQt6 import QtCore, QtGui, QtWidgets
@@ -19,7 +16,7 @@ from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import QDockWidget, QStyle
 
 from not1mm import fsutils
-from not1mm.lib.ham_utility import band2banddef, khz2banddef
+from not1mm.lib.ham_utility import band2banddef
 from not1mm.lib.i18n import load_ui
 from not1mm.lib.preferences import Preferences
 
@@ -29,359 +26,8 @@ logger = logging.getLogger(__name__)
 
 PIXELSPERSTEP = 10
 UPDATE_INTERVAL = 2000
-REDRAW_INTERVAL = 200
-CLEAR_FREQ = 0.1  # 100 Hz
-
-
-def is_new_mult_spot(spot: dict) -> bool:
-    """Whether a spot is a new multiplier in any of the three slots."""
-    return any(spot.get(f"IsMultiplier{i}") for i in (1, 2, 3))
-
-
-def spot_fields(info) -> dict:
-    """The spots multiplier columns for a :class:`ContactInfo`.
-
-    One ``Multiplier<N>``/``IsMultiplier<N>`` pair per multiplier the contest
-    declares, in its own slot order, plus the dupe and invalid flags.  A
-    multiplier with no value cannot be matched and cleared later, so it is
-    never flagged as new; a slot the contest does not declare is left to the
-    column default.
-    """
-    fields = {"IsDupe": int(info.is_dupe), "IsInvalid": int(info.is_invalid)}
-    for slot, mult in enumerate(info.mults, start=1):
-        value = "" if mult.value is None else str(mult.value)
-        fields[f"Multiplier{slot}"] = value
-        fields[f"IsMultiplier{slot}"] = int(bool(value) and mult.is_new)
-    return fields
-
-
-class Database:
-    """
-    An in memory Database class to hold spots.
-    """
-
-    def __init__(self) -> None:
-        self.db = sqlite3.connect(":memory:")
-        self.db.row_factory = self.row_factory
-        self.cursor = self.db.cursor()
-        sql_command = (
-            "create table spots ("
-            "callsign VARCHAR(15) NOT NULL, "
-            "ts DATETIME NOT NULL, "
-            "freq DOUBLE NOT NULL, "  # in kHz
-            "band DOUBLE, "  # in MHz, the canonical DXLOG.Band value
-            "mode VARCHAR(6), "
-            "spotter VARCHAR(15) NOT NULL, "
-            "comment VARCHAR(45), "
-            "Multiplier1 VARCHAR(15), "
-            "Multiplier2 VARCHAR(15), "
-            "Multiplier3 VARCHAR(15), "
-            "IsMultiplier1 BOOLEAN DEFAULT 0, "
-            "IsMultiplier2 BOOLEAN DEFAULT 0, "
-            "IsMultiplier3 BOOLEAN DEFAULT 0, "
-            "IsDupe BOOLEAN DEFAULT 0, "
-            "IsInvalid BOOLEAN DEFAULT 0);"
-        )
-        self.cursor.execute(sql_command)
-
-        self.cursor.execute("CREATE INDEX spot_call_index ON spots (callsign);")
-        self.cursor.execute("CREATE INDEX spot_freq_index ON spots (freq);")
-        self.cursor.execute("CREATE INDEX spot_ts_index ON spots (ts);")
-        self.cursor.execute(
-            "CREATE INDEX spot_call_freq_idx ON spots (callsign, freq);"
-        )
-        self.cursor.execute("CREATE INDEX spot_ts_marked_idx ON spots (ts, comment);")
-
-        self.db.commit()
-
-    @staticmethod
-    def row_factory(cursor, row):
-        """
-        cursor.description:
-        (name, type_code, display_size,
-        internal_size, precision, scale, null_ok)
-        row: (value, value, ...)
-        """
-        return {
-            col[0]: row[idx]
-            for idx, col in enumerate(
-                cursor.description,
-            )
-        }
-
-    def get_like_calls(self, call: str) -> dict:
-        """
-        Returns spots where the spotted callsigns contain the supplied string.
-
-        Parameters
-        ----------
-        call : str
-        The callsign to search for.
-
-        Returns
-        -------
-        a dict like:
-
-        {'K5TUX': [14.0, 21.0], 'N2CQR': [14.0], 'NE4RD': [14.0]}
-        """
-        try:
-            self.cursor.execute(
-                f"select distinct callsign from spots where callsign like '%{call}%' ORDER by callsign ASC;"
-            )
-            result = self.cursor.fetchall()
-            return result
-        except sqlite3.OperationalError as exception:
-            logger.debug("%s", exception)
-            return {}
-
-    def addspot(self, spot: dict, clear_freq=False) -> None:
-        """
-        Add spot to database, replacing any previous spots with the same call
-        on the same band.
-
-        Parameters
-        ----------
-        spot: Dict
-        A dict of the form: {'ts': datetime, 'callsign': str, 'freq': float,
-        'band': str,'mode': str,'spotter': str, 'comment': str}
-
-        clear_freq: bool
-        If True, delete any previous spots around this frequency.
-
-        Returns
-        -------
-        Nothing.
-        """
-
-        if "band" in spot:
-            band = band2banddef(spot.get("band", ""), unknown_band=True)
-        else:
-            band = khz2banddef(spot.get("freq"), unknown_band=True)
-
-        try:
-            delete_call_q = (
-                "delete from spots where callsign = ? and freq between ? and ?"
-            )
-            if "MARKED" not in spot.get("comment", ""):
-                # new spot is not MARKED, don't overwrite any MARKED spot
-                delete_call_q += " and comment not like '%MARKED%'"
-            self.cursor.execute(
-                delete_call_q, (spot.get("callsign"), band.start, band.end)
-            )
-
-            if clear_freq:
-                clear_freq_q = "delete from spots where freq between ? and ?"
-                if "MARKED" not in spot.get("comment", ""):
-                    clear_freq_q += " and comment not like '%MARKED%'"
-                clear_freq_q += ";"
-                self.cursor.execute(
-                    clear_freq_q,
-                    (spot.get("freq") - CLEAR_FREQ, spot.get("freq") + CLEAR_FREQ),
-                )
-
-            self.cursor.execute(
-                "INSERT INTO spots(callsign, ts, freq, band, mode, spotter, "
-                "comment, Multiplier1, Multiplier2, Multiplier3, "
-                "IsMultiplier1, IsMultiplier2, IsMultiplier3, IsDupe, IsInvalid) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    spot["callsign"],
-                    spot.get(
-                        "ts",
-                        datetime.now(UTC).replace(second=0, microsecond=0, tzinfo=None),
-                    ),
-                    spot["freq"],
-                    band.band_mhz,
-                    spot.get("mode", None),
-                    spot.get("spotter", platform.node()),
-                    spot.get("comment", ""),
-                    str(spot.get("Multiplier1", "") or ""),
-                    str(spot.get("Multiplier2", "") or ""),
-                    str(spot.get("Multiplier3", "") or ""),
-                    int(bool(spot.get("IsMultiplier1", False))),
-                    int(bool(spot.get("IsMultiplier2", False))),
-                    int(bool(spot.get("IsMultiplier3", False))),
-                    int(bool(spot.get("IsDupe", False))),
-                    int(bool(spot.get("IsInvalid", False))),
-                ),
-            )
-            self.db.commit()
-        except sqlite3.IntegrityError:
-            ...
-
-    def clear_multipliers(self, band: float, values) -> bool:
-        """Clear the new-mult flag on spots that match a just-logged contact.
-
-        For each of the three multiplier slots, a spot carrying the same value
-        on the same band is no longer a new multiplier.  Returns whether any
-        row changed, so the caller can skip a redraw.
-        """
-        changed = False
-        for slot, value in enumerate(list(values)[:3], start=1):
-            if value in (None, ""):
-                continue
-            self.cursor.execute(
-                f"update spots set IsMultiplier{slot} = 0 "
-                f"where Multiplier{slot} = ? and band = ?",
-                (str(value), float(band)),
-            )
-            changed = changed or self.cursor.rowcount > 0
-        self.db.commit()
-        return changed
-
-    def markspot(self, spot: dict, clear_freq=False) -> None:
-        """
-        Marks a spot that was rightclicked.
-        Changes the time to the future so the marked spot does not get
-        removed with the other normal spots.
-        """
-        the_UTC_time = datetime.now(UTC).isoformat(" ")[:19].split()[1]
-        ts = "2099-01-01 " + the_UTC_time
-        try:
-            self.cursor.execute(
-                f"update spots set ts='{ts}', comment='{spot.get('comment', '')}' where freq='{spot.get('freq', '')}' and callsign='{spot.get('callsign', '')}';"
-            )
-            self.db.commit()
-        except sqlite3.IntegrityError:
-            ...
-
-    def getspots(self) -> list:
-        """
-        Return a list of spots, sorted by the ascending frequency of the spot.
-
-        Parameters
-        ----------
-        None
-
-        Returns
-        -------
-        a list of dicts.
-        """
-        try:
-            self.cursor.execute("select * from spots order by freq ASC;")
-            return self.cursor.fetchall()
-        except sqlite3.OperationalError:
-            return ()
-
-    def getspotsinband(self, start: float, end: float) -> list:
-        """
-        Returns spots in a list of dicts where the spotted frequency
-        is in the range defined, in ascending order.
-
-        Parameters
-        ----------
-        start : float
-        The start frequency.
-        end : float
-        The end frequency.
-
-        Returns
-        -------
-        A list of dicts.
-        """
-        self.cursor.execute(
-            "select * from spots where freq >= ? and freq <= ? order by freq ASC;",
-            (start, end),
-        )
-        return self.cursor.fetchall()
-
-    def get_next_spot(self, current: float, limit: float) -> dict:
-        """
-        Return a list of dict where freq range is defined by current and limit.
-        The list is sorted by the ascending frequency of the spot.
-
-        Parameters
-        ----------
-        current : float
-        The current frequency.
-        limit : float
-        The limit frequency.
-
-        Returns
-        -------
-        A dict of the spot.
-        """
-        self.cursor.execute(
-            "select * from spots where freq > ? and freq <= ? order by freq ASC;",
-            (current, limit),
-        )
-        return self.cursor.fetchone()
-
-    def get_matching_spot(self, dx: str, start: float, end: float) -> dict:
-        """
-        Return the first spot matching supplied dx partial callsign.
-
-        Parameters
-        ----------
-        dx : str
-        The dx partial callsign.
-        start : float
-        The start frequency.
-        end : float
-        The end frequency.
-
-        Returns
-        -------
-        A dict of the spot.
-        """
-
-        self.cursor.execute(
-            "select * from spots where freq >= ? and freq <= ? and callsign like ?;",
-            (start, end, f"%{dx}%"),
-        )
-        return self.cursor.fetchone()
-
-    def get_prev_spot(self, current: float, limit: float) -> dict:
-        """
-        Return a list of dict where freq range is defined in descending order.
-
-        Parameters
-        ----------
-        current : float
-        The current frequency.
-        limit : float
-        The limit frequency.
-
-        Returns
-        -------
-        A list of dicts.
-        """
-        self.cursor.execute(
-            "select * from spots where freq < ? and freq >= ? order by freq DESC;",
-            (current, limit),
-        )
-        return self.cursor.fetchone()
-
-    def delete_spot(self, call: str, freq: float) -> None:
-        """
-        Delete a spot identified by call and frequency.
-        """
-        self.cursor.execute(
-            "delete from spots where callsign = ? and freq = ?", (call, freq)
-        )
-        self.db.commit()
-
-    def delete_spots(self, minutes: int) -> None:
-        """
-        Delete spots older than the specified number of minutes.
-
-        Parameters
-        ----------
-        minutes : int
-        The number of minutes to delete.
-
-        Returns
-        -------
-        None
-        """
-        self.cursor.execute(
-            "delete from spots where ts < datetime('now', ?) and comment not like '%MARKED%';",
-            (f"-{minutes} minutes",),
-        )
-
-    def delete_marks(self) -> None:
-        """Delete marked spots."""
-        self.cursor.execute("delete from spots where ts > datetime('now');")
+SAME_FREQ = 0.005  # 5 Hz; spots within this distance of the RX frequency are considered to be on it.
+SPOT_NEAR_PHONE = 0.5  # 500 Hz; phone spots this close to the RX freq are near it.
 
 
 class BandMapScene(QtWidgets.QGraphicsScene):
@@ -397,29 +43,23 @@ class BandMapScene(QtWidgets.QGraphicsScene):
         self.parent.settings["bandmap_spots_clear_freq"] = action.isChecked()
         Preferences.save()
 
-    def show_only_mults_menu(self, checked):
-        self.parent.settings["bandmap_only_mults"] = bool(checked)
-        if checked:
-            self.parent.settings["bandmap_only_non_mults"] = False
-            self.parent.settings["bandmap_mult_qso"] = False
+    def _set_bandmap_filter(self, key: str, checked: bool) -> None:
+        """Turn one bandmap filter on or off; the three filters exclude each other."""
+        for other in ("bandmap_only_mults", "bandmap_only_non_mults", "bandmap_mult_qso"):
+            if checked and other != key:
+                self.parent.settings[other] = False
+        self.parent.settings[key] = bool(checked)
         Preferences.save()
-        self.parent.request_update()
+        self.parent.update_stations()
+
+    def show_only_mults_menu(self, checked):
+        self._set_bandmap_filter("bandmap_only_mults", checked)
 
     def show_only_non_mults_menu(self, checked):
-        self.parent.settings["bandmap_only_non_mults"] = bool(checked)
-        if checked:
-            self.parent.settings["bandmap_only_mults"] = False
-            self.parent.settings["bandmap_mult_qso"] = False
-        Preferences.save()
-        self.parent.request_update()
+        self._set_bandmap_filter("bandmap_only_non_mults", checked)
 
     def show_mult_qso_menu(self, checked):
-        self.parent.settings["bandmap_mult_qso"] = bool(checked)
-        if checked:
-            self.parent.settings["bandmap_only_mults"] = False
-            self.parent.settings["bandmap_only_non_mults"] = False
-        Preferences.save()
-        self.parent.request_update()
+        self._set_bandmap_filter("bandmap_mult_qso", checked)
 
     def contextMenuEvent(self, event):
         menu = QtWidgets.QMenu()
@@ -429,65 +69,49 @@ class BandMapScene(QtWidgets.QGraphicsScene):
         # QGraphicsPolygonItem, which is not a QObject and has no property()
         # at all, so the menu belongs to the labels alone.
         callsign = None
+        rowid = None
+        marked = False
         if isinstance(item, QtWidgets.QGraphicsTextItem):
             callsign = item.property("callsign")
+            rowid = item.property("rowid")
+            marked = bool(item.property("marked"))
         if callsign:
             freq = item.property("freq")
-            comment = item.toolTip()
 
             menu.addAction(
                 "Confirm",
-                lambda: self.parent.spots.addspot(
-                    {
-                        "callsign": callsign,
-                        "freq": freq,
-                        "comment": comment,
-                    },
-                    True,
-                ),
+                lambda: self.parent.spots.confirm(rowid, callsign, freq),
             )
-            if "MARKED" in comment:
+            if marked:
                 menu.addAction(
                     "Unmark",
-                    lambda: self.parent.spots.addspot(
-                        {
-                            "callsign": callsign,
-                            "freq": freq,
-                            "comment": comment.replace("MARKED", ""),
-                        },
-                        True,
-                    ),
+                    lambda: self.parent.spots.set_marked(rowid, callsign, freq, False),
                 )
             else:
                 menu.addAction(
                     "Mark",
-                    lambda: self.parent.spots.markspot(
-                        {
-                            "callsign": callsign,
-                            "freq": freq,
-                            "comment": comment + " MARKED",
-                        },
-                        True,
-                    ),
+                    lambda: self.parent.spots.set_marked(rowid, callsign, freq, True),
                 )
             menu.addAction(
-                "Delete", lambda: self.parent.spots.delete_spot(callsign, freq)
+                "Delete",
+                lambda: self.parent.spots.delete_spot(rowid, callsign, freq),
             )
             menu.addSeparator()
 
+        settings = self.parent.settings
         act_m = menu.addAction("Show Only Multipliers")
         act_m.setCheckable(True)
-        act_m.setChecked(bool(self.parent.settings.get("bandmap_only_mults", False)))
+        act_m.setChecked(bool(settings.get("bandmap_only_mults", False)))
         act_m.triggered.connect(self.show_only_mults_menu)
 
         act_nm = menu.addAction("Show Only Non-Multipliers (Hide Mults & Worked)")
         act_nm.setCheckable(True)
-        act_nm.setChecked(bool(self.parent.settings.get("bandmap_only_non_mults", False)))
+        act_nm.setChecked(bool(settings.get("bandmap_only_non_mults", False)))
         act_nm.triggered.connect(self.show_only_non_mults_menu)
 
         act_mq = menu.addAction("Mult+QSO")
         act_mq.setCheckable(True)
-        act_mq.setChecked(bool(self.parent.settings.get("bandmap_mult_qso", False)))
+        act_mq.setChecked(bool(settings.get("bandmap_mult_qso", False)))
         act_mq.triggered.connect(self.show_mult_qso_menu)
         menu.addSeparator()
 
@@ -500,10 +124,8 @@ class BandMapScene(QtWidgets.QGraphicsScene):
             action.setChecked(True)
 
         menu.exec(event.screenPos())
-        # Any of the Confirm/Mark/Unmark/Delete actions mutate the spot
-        # database without going through msg_from_main, so schedule a
-        # repaint to reflect the change.
-        self.parent.request_update()
+        # Confirm/Mark/Unmark/Delete mutate the store, which emits changed;
+        # the window's refresh timer picks that up.
 
 
 class BandMapWindow(QDockWidget):
@@ -531,39 +153,48 @@ class BandMapWindow(QDockWidget):
     test_for_data = None
     bandwidth = 0
     bandwidth_mark = []  # noqa: RUF012
-    worked_list = {}  # noqa: RUF012
-    dupe_type = 2  # default: work each band
+    spot_near = ("", False)
     multicast_interface = None
-    text_color = QColor(45, 45, 45)
-    worked_color = QColor(128, 128, 128)
 
     dark_text_color = QColor(205, 214, 244)  # Catppuccin Mocha Text
     dark_worked_color = QColor(108, 112, 134)  # Catppuccin Mocha Overlay0
     dark_marked_color = QColor(249, 226, 175)  # Catppuccin Mocha Yellow
-    dark_mult_color = QColor(166, 227, 161)  # Catppuccin Mocha Green
+    dark_mult1_color = QColor(166, 227, 161)  # Catppuccin Mocha Green
+    dark_mult2_color = QColor(250, 179, 135)  # Catppuccin Mocha Peach
+    dark_mult3_color = QColor(245, 194, 231)  # Catppuccin Mocha Pink
 
     light_text_color = QColor(76, 79, 105)  # Catppuccin Latte Text
     light_worked_color = QColor(156, 160, 176)  # Catppuccin Latte Overlay0
     light_marked_color = QColor(223, 142, 29)  # Catppuccin Latte Yellow
-    light_mult_color = QColor(64, 160, 43)  # Catppuccin Latte Green
-    cluster_expire = pyqtSignal(str)
+    light_mult1_color = QColor(64, 160, 43)  # Catppuccin Latte Green
+    light_mult2_color = QColor(254, 100, 11)  # Catppuccin Latte Peach
+    light_mult3_color = QColor(234, 118, 203)  # Catppuccin Latte Pink
+
+    text_color = light_text_color
+    worked_color = light_worked_color
+    marked_color = light_marked_color
+    mult1_color = light_mult1_color
+    mult2_color = light_mult2_color
+    mult3_color = light_mult3_color
+
     message = pyqtSignal(dict)
     bandmapwindow_closed = pyqtSignal()
 
-    def __init__(self, action):
+    def __init__(self, action, spots):
         super().__init__()
         self.action = action
+        self.settings = Preferences.data()
+        self.spots = spots
         self.active = False
+        self.dirty = False
         self._udpwatch = None
 
         load_ui(self, fsutils.APP_DATA_PATH / "bandmap.ui")
         # self.thefont = QFont("JetBrains Mono", 10, QFont.Weight.Thin)
         self.thefont = QFont("JetBrains Mono", 10)
-        self.settings = Preferences.data()
         self.clear_spot_olderSpinBox.setValue(
-            int(self.settings.get("cluster_expire", 1))
+            int(self.settings.get("cluster_expire", 10))
         )
-        self.agetime = self.clear_spot_olderSpinBox.value()
         self.clear_spot_olderSpinBox.valueChanged.connect(self.spot_aging_changed)
         self.clearButton.clicked.connect(self.clear_spots)
         pixmapi = QStyle.StandardPixmap.SP_TrashIcon
@@ -573,32 +204,84 @@ class BandMapWindow(QDockWidget):
         self.clearmarkedButton.setIcon(icon)
         self.zoominButton.clicked.connect(self.zoom_in)
         self.zoomoutButton.clicked.connect(self.zoom_out)
-        self.spots = Database()
+        self.spots.changed.connect(self.mark_dirty)
         self.bandmap_scene = BandMapScene(self)
         self.bandmap_scene.setFont(self.thefont)
         self.bandmap_scene.clear()
         self.bandmap_scene.setFocusOnTouch(False)
         self.bandmap_scene.selectionChanged.connect(self.spot_clicked)
-        self.graphicsView.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.graphicsView.customContextMenuRequested.connect(self._open_bandmap_context_menu)
-        self.graphicsView.viewport().setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
-        self.graphicsView.viewport().customContextMenuRequested.connect(self._open_bandmap_context_menu)
         self.freq = 0.0
         self.keepRXCenter = False
         self.update_timer = QtCore.QTimer()
         self.update_timer.timeout.connect(self.update_station_timer)
         self.update_timer.start(UPDATE_INTERVAL)
-        self.redraw_timer = QtCore.QTimer()
-        self.redraw_timer.setSingleShot(True)
-        self.redraw_timer.setInterval(REDRAW_INTERVAL)
-        self.redraw_timer.timeout.connect(self.update_stations)
         self.setDarkMode()
         self.update()
-        self.request_workedlist()
 
     def setActive(self, mode: bool):
         self.active = bool(mode)
-        self.request_workedlist()
+
+    def spots_after(self, spots: list, call: str) -> list:
+        """
+        Return the spots after call.
+
+        The spots begin with the spots on the RX frequency, then follow the
+        spots in the jump direction. If call is on the RX frequency, return
+        the spots after it, else the spots after all spots on the RX
+        frequency. Thus the jumps also go through several spots on one
+        frequency.
+        """
+        on_freq = [
+            spot.get("callsign")
+            for spot in spots
+            if abs(spot.get("freq") - self.rx_freq) < SAME_FREQ
+        ]
+        start = on_freq.index(call) + 1 if call in on_freq else len(on_freq)
+        return spots[start:]
+
+    def set_spot_near(self, call: str, dupe: bool) -> None:
+        """Send the spot near the VFO to the main window, if it changed."""
+        if (call, dupe) != self.spot_near:
+            self.spot_near = (call, dupe)
+            self.message.emit({"cmd": "SPOTNEAR", "call": call, "dupe": dupe})
+
+    def send_spot_near(self, mode: str) -> None:
+        """
+        Send the spot nearest to the RX frequency to the main window.
+
+        On one frequency, the spots that are not dupes come first.
+        """
+        # A spot is on the dial frequency. The SSB passband is on one side of
+        # it, thus the radio bandwidth is too wide. Use a fixed value for phone.
+        # For other modes, use the radio bandwidth. If there is none, use 0.25.
+        if mode in ("LSB", "USB", "AM", "FM", "SSB"):
+            tolerance = SPOT_NEAR_PHONE
+        elif self.bandwidth:
+            tolerance = self.bandwidth / 2 / 1000
+        else:
+            tolerance = 0.25
+        spots = self.spots.getspotsinband(
+            self.rx_freq - tolerance, self.rx_freq + tolerance
+        )
+        spot = min(
+            spots,
+            key=lambda spot: (
+                abs(spot.get("freq") - self.rx_freq),
+                bool(spot.get("IsDupe")),
+                spot.get("callsign"),
+            ),
+            default={},
+        )
+        call = spot.get("callsign", "")
+        self.set_spot_near(call, bool(spot.get("IsDupe")))
+
+    def tune_to_spot(self, spot: dict) -> None:
+        """Tune to the spot."""
+        cmd = {}
+        cmd["cmd"] = "TUNE"
+        cmd["freq"] = spot.get("freq", self.rx_freq)
+        cmd["spot"] = spot.get("callsign", "")
+        self.message.emit(cmd)
 
     def msg_from_main(self, packet):
         """Process messages from the main screen."""
@@ -620,75 +303,22 @@ class BandMapWindow(QDockWidget):
             self.bandwidth = int(bw_returned)
             step, _ = self.determine_step_digits()
             self.drawTXRXMarks(step)
+            self.send_spot_near(packet.get("mode", ""))
             return
-        if packet.get("cmd", "") == "NEXTSPOT" and self.rx_freq:
-            all_spots = self.spots.getspotsinband(
-                self.currentBand.start, self.currentBand.end
-            ) or []
-            candidates = sorted(
-                (
-                    s
-                    for s in all_spots
-                    if float(s.get("freq", 0.0) or 0.0) > float(self.rx_freq) + 0.05
-                    and self._spot_is_visible(s)
-                ),
-                key=lambda s: float(s.get("freq", 0.0) or 0.0),
-            )
-            spot = candidates[0] if candidates else None
-            if spot:
-                cmd = {}
-                cmd["cmd"] = "TUNE"
-                cmd["freq"] = spot.get("freq", self.rx_freq)
-                cmd["spot"] = spot.get("callsign", "")
-                self.message.emit(cmd)
-            return
-        if packet.get("cmd", "") == "PREVSPOT" and self.rx_freq:
-            all_spots = self.spots.getspotsinband(
-                self.currentBand.start, self.currentBand.end
-            ) or []
-            candidates = sorted(
-                (
-                    s
-                    for s in all_spots
-                    if float(s.get("freq", 0.0) or 0.0) < float(self.rx_freq) - 0.05
-                    and self._spot_is_visible(s)
-                ),
-                key=lambda s: float(s.get("freq", 0.0) or 0.0),
-                reverse=True,
-            )
-            spot = candidates[0] if candidates else None
-            if spot:
-                cmd = {}
-                cmd["cmd"] = "TUNE"
-                cmd["freq"] = spot.get("freq", self.rx_freq)
-                cmd["spot"] = spot.get("callsign", "")
-                self.message.emit(cmd)
-            return
-
-        if packet.get("cmd", "") == "DX":
-            spot = packet
-            spot["callsign"] = packet.get("dx", "")  # rename field
-            self.spots.addspot(
-                spot, clear_freq=self.settings.get("bandmap_spots_clear_freq", False)
-            )
-            self.request_update()
-            return
-        if packet.get("cmd", "") == "MARKDX":
-            dx = packet.get("dx", "")
-            freq = packet.get("freq", 0.0)
-            the_UTC_time = datetime.now(UTC).isoformat(" ")[:19].split()[1]
-            comment = packet.get("comment", "")
-            spot = {
-                "ts": "2099-01-01 " + the_UTC_time,
-                "callsign": dx,
-                "freq": freq,
-                "band": self.currentBand.name,
-                "mode": "DX",
-                "spotter": platform.node(),
-                "comment": comment,
-            }
-            self.spots.addspot(spot, clear_freq=True)
-            self.request_update()
+        if packet.get("cmd", "") in ("NEXTSPOT", "PREVSPOT") and self.rx_freq:
+            if packet.get("cmd", "") == "NEXTSPOT":
+                spots = self.spots.getspotsinband(
+                    self.rx_freq - SAME_FREQ, self.currentBand.end
+                )
+            else:
+                spots = self.spots.getspotsinband(
+                    self.currentBand.start, self.rx_freq + SAME_FREQ
+                )[::-1]
+            # Skip the dupes and the spots hidden by the bandmap filters.
+            for spot in self.spots_after(spots, packet.get("call", "")):
+                if not spot.get("IsDupe") and self._spot_is_visible(spot):
+                    self.tune_to_spot(spot)
+                    break
             return
 
         if packet.get("cmd", "") == "FINDDX":
@@ -702,12 +332,6 @@ class BandMapWindow(QDockWidget):
                 cmd["freq"] = spot.get("freq", self.rx_freq)
                 cmd["spot"] = spot.get("callsign", "")
                 self.message.emit(cmd)
-            return
-        if packet.get("cmd", "") == "WORKED":
-            self.worked_list = packet.get("worked", {})
-            self.dupe_type = packet.get("dupe_type", 2)
-            logger.debug("%s", f"{self.worked_list}")
-            self.request_update()
             return
         if packet.get("cmd", "") == "CALLCHANGED":
             call = packet.get("call", "")
@@ -740,10 +364,18 @@ class BandMapWindow(QDockWidget):
         if setdarkmode is True:
             self.text_color = self.dark_text_color
             self.worked_color = self.dark_worked_color
+            self.marked_color = self.dark_marked_color
+            self.mult1_color = self.dark_mult1_color
+            self.mult2_color = self.dark_mult2_color
+            self.mult3_color = self.dark_mult3_color
             self.update()
         else:
             self.text_color = self.light_text_color
             self.worked_color = self.light_worked_color
+            self.marked_color = self.light_marked_color
+            self.mult1_color = self.light_mult1_color
+            self.mult2_color = self.light_mult2_color
+            self.mult3_color = self.light_mult3_color
             self.update()
 
     def spot_clicked(self):
@@ -760,27 +392,14 @@ class BandMapWindow(QDockWidget):
             cmd["spot"] = item.toPlainText().split()[0]
             self.message.emit(cmd)
 
-    def request_workedlist(self):
-        """Request worked call list from logger"""
-        cmd = {}
-        cmd["cmd"] = "GETWORKEDLIST"
-        self.message.emit(cmd)
-
-    def request_update(self):
-        """Schedule a scene rebuild, coalescing bursts of incoming spots
-        into a single redraw instead of one full rebuild per spot."""
-        self.redraw_timer.start()
-
-    def clear_multipliers(self, band, values) -> None:
-        """Un-green spots that a just-logged contact has made worked.
-
-        *values* are the logged contact's three multiplier keys, in slot order.
-        """
-        if self.spots.clear_multipliers(band, values):
-            self.request_update()
+    def mark_dirty(self):
+        """Note that the store changed; the refresh timer does the redraw."""
+        self.dirty = True
 
     def update_station_timer(self):
-        """doc"""
+        """Rebuild the scene at most once per interval, and only if needed."""
+        if not self.dirty:
+            return
         self.update_stations()
 
     def update(self):
@@ -929,37 +548,39 @@ class BandMapWindow(QDockWidget):
             brush = QtGui.QBrush(color)
             currentPolygon.append(self.bandmap_scene.addPolygon(poly, pen, brush))
 
-    def _refresh_bandmap_mults(self):
-        try:
-            mw = getattr(self, "parent", None)
-            if not mw or not getattr(mw, "contest", None): return
-            from not1mm.lib import contact_info
-            b = float(getattr(self.currentBand, "band_mhz", 0.0) or 0.0)
-            if not b: return
-            rm = (getattr(mw, "radio_state", {}) or {}).get("mode", "")
-            ch = False
-            for r in (self.spots.getspotsinband(self.currentBand.start, self.currentBand.end) or []):
-                c = r.get("callsign", "")
-                if not c: continue
-                cmt = r.get("comment", "") or ""
-                m = r.get("mode") or rm
-                for tk in ("FT8", "FT4", "RTTY", "CW"):
-                    if tk in cmt: m = tk; break
-                nf = spot_fields(contact_info.build(mw, mw.contest, c, band=b, mode=m))
-                if int(r.get("IsMultiplier1", 0)) != nf.get("IsMultiplier1", 0) or int(r.get("IsDupe", 0)) != nf.get("IsDupe", 0):
-                    self.spots.cursor.execute("UPDATE spots SET Multiplier1=?,Multiplier2=?,Multiplier3=?,IsMultiplier1=?,IsMultiplier2=?,IsMultiplier3=?,IsDupe=?,IsInvalid=? WHERE callsign=? AND freq=?", (nf.get("Multiplier1",""),nf.get("Multiplier2",""),nf.get("Multiplier3",""),nf.get("IsMultiplier1",0),nf.get("IsMultiplier2",0),nf.get("IsMultiplier3",0),nf.get("IsDupe",0),nf.get("IsInvalid",0),c,r.get("freq")))
-                    ch = True
-            if ch: self.spots.db.commit()
-        except Exception: pass
+    def contact_status(self, spot) -> None:
+        """Paint the spot in priority order: invalid, dupe, new mult, blank."""
+        message, pen_color = "", self.text_color
+        if spot.get("IsMarked"):
+            message, pen_color = "Marked", self.marked_color
+        elif spot.get("IsInvalid"):
+            message, pen_color = "Invalid", self.worked_color
+        elif spot.get("IsDupe"):
+            message, pen_color = "Dupe", self.worked_color
+        else:
+            new_mults = [
+                spot.get(f"Multiplier{n}")
+                for n in (1, 2, 3)
+                if spot.get(f"IsMultiplier{n}") and spot.get(f"Multiplier{n}")
+            ]
+            if new_mults:
+                mult_str = ", ".join(new_mults)
+                if len(new_mults) >= 3:
+                    prefix, pen_color = "Triple Mult", self.mult3_color
+                elif len(new_mults) == 2:
+                    prefix, pen_color = "Double Mult", self.mult2_color
+                else:
+                    prefix, pen_color = "New Mult", self.mult1_color
+                message = f"{prefix}: {mult_str}"
+        return message, pen_color
 
     def update_stations(self):
         """doc"""
         self.update_timer.setInterval(UPDATE_INTERVAL)
         if self.active is False or not self.isVisible():
             return
+        self.dirty = False
         self.clear_all_callsign_from_scene()
-        self.spot_aging()
-        self._refresh_bandmap_mults()
         step, _digits = self.determine_step_digits()
 
         result = self.spots.getspotsinband(self.currentBand.start, self.currentBand.end)
@@ -971,48 +592,32 @@ class BandMapWindow(QDockWidget):
         if result:
             # ⌾ ⦿ 🗼 ⛯ ⊕ ⊞ ⁙ ⁘ ⁕ ⌖ Ⓟ ✦ 🄿 🄿 Ⓢ 🅂 🏔
             min_y = 0.0
-            for items in result:
-                if not self._spot_is_visible(items):
+            for spot in result:
+                if not self._spot_is_visible(spot):
                     continue
+                comment = spot.get("comment")
                 flag = " @"
-                if "CW" in items.get("comment"):
+                if "CW" in comment:
                     flag = " ○"
-                if "NCDXF B" in items.get("comment"):
+                if "NCDXF B" in comment:
                     flag = " 🗼"
-                if "BCN " in items.get("comment"):
+                if "BCN " in comment:
                     flag = " 🗼"
-                if "FT8" in items.get("comment"):
+                if "FT8" in comment:
                     flag = " ⦿"
-                if "FT4" in items.get("comment"):
+                if "FT4" in comment:
                     flag = " ⦿"
-                if "RTTY" in items.get("comment"):
+                if "RTTY" in comment:
                     flag = " ⌾"
-                if "POTA" in items.get("comment"):
+                if "POTA" in comment:
                     flag += "[P]"
-                if "SOTA" in items.get("comment"):
+                if "SOTA" in comment:
                     flag += "[S]"
 
-                pen_color = self.text_color
-                if "MARKED" in items.get("comment"):
-                    setdarkmode = self.is_it_dark()
-                    if setdarkmode is True:
-                        pen_color = self.dark_marked_color
-                    else:
-                        pen_color = self.light_marked_color
-                elif is_new_mult_spot(items):
-                    if self.is_it_dark():
-                        pen_color = self.dark_mult_color
-                    else:
-                        pen_color = self.light_mult_color
-                if items.get("callsign") in self.worked_list:
-                    call_bandlist = self.worked_list.get(items.get("callsign"))
-                    if (
-                        self.dupe_type == 1
-                        or self.currentBand.band_mhz in call_bandlist
-                    ):
-                        pen_color = self.worked_color
+                message, pen_color = self.contact_status(spot)
+
                 freq_y = (
-                    (items.get("freq") - self.currentBand.start) / step
+                    (spot.get("freq") - self.currentBand.start) / step
                 ) * PIXELSPERSTEP
                 text_y = max(min_y + 5, freq_y)
                 self.lineitemlist.append(
@@ -1021,11 +626,11 @@ class BandMapWindow(QDockWidget):
                     )
                 )
                 text = self.bandmap_scene.addText(
-                    items.get("callsign")
+                    spot.get("callsign")
                     + flag
                     + entity
                     + " "
-                    + items.get("ts").split()[1][:-3]
+                    + spot.get("ts").split()[1][:-3]
                 )
                 text.setFont(self.thefont)
                 text.document().setDocumentMargin(0)
@@ -1035,12 +640,34 @@ class BandMapWindow(QDockWidget):
                     | QtWidgets.QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
                     | text.flags()
                 )
-                text.setProperty("callsign", items.get("callsign"))
-                text.setProperty("freq", items.get("freq"))
-                text.setToolTip(items.get("comment"))
+                text.setProperty("callsign", spot.get("callsign"))
+                text.setProperty("freq", spot.get("freq"))
+                text.setProperty("rowid", spot.get("rowid"))
+                text.setProperty("marked", bool(spot.get("IsMarked")))
+                tooltip = " - ".join([x for x in (comment, message) if x])
+                text.setToolTip(tooltip)
                 text.setDefaultTextColor(pen_color)
                 min_y = text_y + text.boundingRect().height() / 2
                 self.textItemList.append(text)
+
+    # Phone segments: spots below these frequencies are not shown.
+    MIN_SPOT_FREQ = {"20m": 14100.0, "15m": 21200.0, "10m": 28350.0}  # noqa: RUF012
+
+    def _spot_is_visible(self, spot: dict) -> bool:
+        """Whether the bandmap filters let this spot through."""
+        min_freq = self.MIN_SPOT_FREQ.get(getattr(self.currentBand, "name", ""))
+        freq = float(spot.get("freq", 0.0) or 0.0)
+        if min_freq is not None and freq < min_freq:
+            return False
+        worked = bool(spot.get("IsDupe"))
+        is_mult = any(spot.get(f"IsMultiplier{n}") for n in (1, 2, 3))
+        if self.settings.get("bandmap_only_mults", False) and (not is_mult or worked):
+            return False
+        if self.settings.get("bandmap_only_non_mults", False) and (is_mult or worked):
+            return False
+        if self.settings.get("bandmap_mult_qso", False) and worked:
+            return False
+        return True
 
     def determine_step_digits(self):
         """doc"""
@@ -1065,18 +692,13 @@ class BandMapWindow(QDockWidget):
             self.currentBand = band2banddef(band, unknown_band=True)
             self.update()
 
-    def spot_aging(self) -> None:
-        """Delete spots older than age time."""
-        if self.agetime:
-            self.spots.delete_spots(self.agetime)
-
     def clear_all_callsign_from_scene(self) -> None:
         """Remove callsigns from the scene."""
-        for items in self.textItemList:
-            self.bandmap_scene.removeItem(items)
+        for item in self.textItemList:
+            self.bandmap_scene.removeItem(item)
         self.textItemList.clear()
-        for items in self.lineitemlist:
-            self.bandmap_scene.removeItem(items)
+        for item in self.lineitemlist:
+            self.bandmap_scene.removeItem(item)
         self.lineitemlist.clear()
 
     def clear_freq_mark(self, currentPolygon) -> None:
@@ -1089,128 +711,25 @@ class BandMapWindow(QDockWidget):
     def clear_spots(self) -> None:
         """Delete all spots from the database."""
         self.spots.delete_spots(0)
-        self.request_update()
 
     def clear_marked(self) -> None:
         """Delete all marked spots."""
         self.spots.delete_marks()
-        self.request_update()
 
     def spot_aging_changed(self) -> None:
-        """Called when spot aging spinbox is changed."""
-        self.agetime = self.clear_spot_olderSpinBox.value()
-        self.cluster_expire.emit(str(self.agetime))
-
-
-    def _open_bandmap_context_menu(self, pos):
-        if not hasattr(self, "bandmap_scene") or self.bandmap_scene is None:
-            return
-        scene_pos = self.graphicsView.mapToScene(pos)
-        global_pos = self.graphicsView.viewport().mapToGlobal(pos)
-        menu = QtWidgets.QMenu(self.graphicsView)
-        item = self.bandmap_scene.itemAt(scene_pos, QtGui.QTransform())
-        callsign = item.property("callsign") if isinstance(item, QtWidgets.QGraphicsTextItem) else None
-        if callsign:
-            freq = item.property("freq")
-            comment = item.toolTip() or ""
-            menu.addAction(
-                "Confirm",
-                lambda c=callsign, f=freq, cm=comment: (
-                    self.spots.addspot({"callsign": c, "freq": f, "comment": cm}, True),
-                    self.request_update(),
-                ),
-            )
-            if "MARKED" in comment:
-                menu.addAction(
-                    "Unmark",
-                    lambda c=callsign, f=freq, cm=comment: (
-                        self.spots.addspot({"callsign": c, "freq": f, "comment": cm.replace("MARKED", "")}, True),
-                        self.request_update(),
-                    ),
-                )
-            else:
-                menu.addAction(
-                    "Mark",
-                    lambda c=callsign, f=freq, cm=comment: (
-                        self.spots.markspot({"callsign": c, "freq": f, "comment": cm + " MARKED"}, True),
-                        self.request_update(),
-                    ),
-                )
-            menu.addAction(
-                "Delete",
-                lambda c=callsign, f=freq: (
-                    self.spots.delete_spot(c, f),
-                    self.request_update(),
-                ),
-            )
-            menu.addSeparator()
-        act_m2 = menu.addAction("Show Only Multipliers")
-        act_m2.setCheckable(True)
-        act_m2.setChecked(bool(self.settings.get("bandmap_only_mults", False)))
-        act_m2.triggered.connect(self.bandmap_scene.show_only_mults_menu)
-
-        act_nm2 = menu.addAction("Show Only Non-Multipliers (Hide Mults & Worked)")
-        act_nm2.setCheckable(True)
-        act_nm2.setChecked(bool(self.settings.get("bandmap_only_non_mults", False)))
-        act_nm2.triggered.connect(self.bandmap_scene.show_only_non_mults_menu)
-
-        act_mq2 = menu.addAction("Mult+QSO")
-        act_mq2.setCheckable(True)
-        act_mq2.setChecked(bool(self.settings.get("bandmap_mult_qso", False)))
-        act_mq2.triggered.connect(self.bandmap_scene.show_mult_qso_menu)
-        menu.addSeparator()
-
-        action = menu.addAction(
-            "New spots clear frequency",
-            lambda checked=False: self.bandmap_scene.new_spots_clear_frequency_menu(action),
-        )
-        action.setCheckable(True)
-        action.setChecked(bool(self.settings.get("bandmap_spots_clear_freq", False)))
-        menu.exec(global_pos)
-
-
-    def _spot_is_visible(self, items: dict) -> bool:
-        min_spot_freq = {
-            "20m": 14100.0,
-            "15m": 21200.0,
-            "10m": 28350.0,
-        }.get(getattr(self.currentBand, "name", ""), None)
-        spot_freq = float(items.get("freq", 0.0) or 0.0)
-        if min_spot_freq is not None and spot_freq < min_spot_freq:
-            return False
-        spot_call = items.get("callsign", "")
-        _wk = self._is_spot_worked(spot_call)
-        _is_mult = is_new_mult_spot(items)
-        if self.settings.get("bandmap_only_mults", False) and (not _is_mult or _wk):
-            return False
-        if self.settings.get("bandmap_only_non_mults", False) and (_is_mult or _wk):
-            return False
-        if self.settings.get("bandmap_mult_qso", False) and _wk:
-            return False
-        return True
-
-    def _is_spot_worked(self, callsign: str) -> bool:
-        if not callsign or callsign not in self.worked_list:
-            return False
-        call_bandlist = self.worked_list.get(callsign) or []
-        return self.dupe_type == 1 or self.currentBand.band_mhz in call_bandlist
-
-    def _is_cq_freq_spot(self, freq: float) -> bool:
-        try:
-            rx = getattr(self, "rx_freq", None)
-            if rx is None or freq is None:
-                return False
-            return abs(float(freq) - float(rx)) <= 1.5
-        except Exception:
-            return False
-
-    def _set_bandmap_view_filter(self, mode: str) -> None:
-        self.settings["bandmap_view_filter"] = mode
+        """Apply the spot aging spinbox."""
+        minutes = int(self.clear_spot_olderSpinBox.value())
+        self.settings["cluster_expire"] = minutes
         Preferences.save()
-        self.request_update()
+        self.spots.age()
 
     def showContextMenu(self) -> None:
         """doc string for the linter"""
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        """Clear the spot near the VFO. A hidden bandmap gets no radio state."""
+        self.set_spot_near("", False)
+        super().hideEvent(event)
 
     def closeEvent(self, _event: QtGui.QCloseEvent) -> None:
         """Triggered when instance closes."""

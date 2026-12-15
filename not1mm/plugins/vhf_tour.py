@@ -1,7 +1,15 @@
-"""VHF/UHF/SHF contest with 1-hour tour periods (VHF-TOUR)"""
+"""VHF/UHF/SHF contest with one-hour tour periods (VHF-TOUR)
+
+The scoring and exchange follow the SRR Field Day rules in
+:mod:`not1mm.plugins.fd_srr`; the difference is that a station may be worked
+once per band in each UTC hour, so every hour is its own tour.  No public
+rules page for this exact format was found; the implemented rule is the one
+in :meth:`Contest.specific_contest_check_dupe`.
+"""
 
 import datetime
 from decimal import Decimal
+from not1mm.lib.contest import period_key
 from not1mm.lib.ham_utility import distance, khz2banddef
 from not1mm.plugins.fd_srr import Contest as FdSrrContest, get_band_mult
 
@@ -11,27 +19,40 @@ class Contest(FdSrrContest):
 
     DisplayName = "VHF-TOUR"
     CabrilloName = "VHF-TOUR"
+    EdiName = "VHF-TOUR"
     # VHF/SHF contest logic
     DupeType = 5
+    PeriodMinutes = 60
 
-    def specific_contest_check_dupe(self, call: str, band, mode: str) -> bool:
-        """Return True if the callsign has already been worked on this band within the current UTC hour."""
+    def set_contact_vars(self):
+        super().set_contact_vars()
         parent = self.parent
+        parent.contact["MiscText"] = period_key(
+            parent.contact.get("TS", ""), self.PeriodMinutes
+        )
+
+    def specific_contest_check_dupe(self, call: str, contact=None) -> dict:
+        """True if the call was worked on this band in the same UTC hour."""
+        parent = self.parent
+        contact = contact or parent.contact
         call_clean = str(call or "").strip().upper()
         if not call_clean:
-            return False
+            return {"isdupe": False}
 
-        band_str = str(band or "")
-        ts = str(parent.contact.get("TS", "") or "")
-        if len(ts) < 13:
-            ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        hour_prefix = ts[:13]
+        band_str = str(contact.get("Band", "") or "")
+        ts = str(contact.get("TS", "") or "")
+        if not ts:
+            ts = datetime.datetime.now(datetime.timezone.utc).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+        hour_key = period_key(ts, self.PeriodMinutes)
 
         res = parent.database.exec_sql(
-            "select count(*) as cnt from dxlog where ContestNR = ? and Call = ? and Band = ? and TS like ?;",
-            (parent.database.current_contest, call_clean, band_str, f"{hour_prefix}%"),
+            "select count(*) as cnt from dxlog where ContestNR = ? and Call = ? "
+            "and Band = ? and MiscText = ?;",
+            (parent.database.current_contest, call_clean, band_str, hour_key),
         )
-        return bool(res and int(res.get("cnt", 0)) > 0)
+        return {"isdupe": bool(res and int(res.get("cnt", 0)) > 0)}
 
     def recalculate_mults(self):
         """Rescore contacts with 1-hour tour periods."""
@@ -42,7 +63,8 @@ class Contest(FdSrrContest):
             freq_val = contact.get("Freq", 0)
             bdef = khz2banddef(Decimal(str(freq_val))) if freq_val else None
             band = bdef.name if bdef else str(contact.get("Band", "") or "")
-            hour_key = str(contact.get("TS", "") or "")[:13]
+            hour_key = period_key(contact.get("TS", ""), self.PeriodMinutes)
+            contact["MiscText"] = hour_key
             dupe_key = (call, band, hour_key)
 
             their_grid = str(contact.get("Exchange1", "") or "").upper()

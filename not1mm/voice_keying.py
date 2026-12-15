@@ -99,11 +99,12 @@ class Voice(QObject):
         super().__init__()
         """setup interface"""
         self.pref = Preferences.data()
+        self.time_to_quit = False
 
     def run(self):
         self._proc = None
         player = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
-        while True:
+        while not self.time_to_quit:
             keyed = False
             while len(self.voicings):
                 if not keyed:
