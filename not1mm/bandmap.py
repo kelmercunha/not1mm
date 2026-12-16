@@ -655,6 +655,8 @@ class BandMapWindow(QDockWidget):
 
     def _spot_is_visible(self, spot: dict) -> bool:
         """Whether the bandmap filters let this spot through."""
+        if spot.get("callsign") == "CQ":
+            return True  # your CQ frequency mark is never filtered out
         min_freq = self.MIN_SPOT_FREQ.get(getattr(self.currentBand, "name", ""))
         freq = float(spot.get("freq", 0.0) or 0.0)
         if min_freq is not None and freq < min_freq:

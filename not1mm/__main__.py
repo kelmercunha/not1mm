@@ -3058,6 +3058,10 @@ class MainWindow(QtWidgets.QMainWindow):
         None
         """
 
+        # The docks get closed along with the main window; without this flag
+        # each one records itself as closed by the operator, and the next
+        # start opens without it (or out of place).
+        self.main_window_closing = True
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("windowState", self.saveState())
         self.settings.sync()
