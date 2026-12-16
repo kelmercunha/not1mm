@@ -17,6 +17,7 @@ from rapidfuzz.distance import Levenshtein
 
 from not1mm import fsutils
 from not1mm.lib.database import DataBase
+from not1mm.lib import custom_options
 from not1mm.lib.i18n import load_ui
 from not1mm.lib.preferences import Preferences
 from not1mm.lib.super_check_partial import SCP
@@ -59,6 +60,11 @@ class CheckWindow(QDockWidget):
         self.database.current_contest = self.pref.get("contest", 0)
 
         load_ui(self, fsutils.APP_DATA_PATH / "checkwindow.ui")
+        if custom_options.get(self.pref, "checkwindow_master_only"):
+            # Settings -> Custom: only the Master list, in a large bold font.
+            self.masterScrollWidget.setStyleSheet("font-size: 18pt; font-weight: bold;")
+            for name in ("dxcScrollWidget", "qsoScrollWidget", "logListLabel", "telnetListLabel"):
+                getattr(self, name).hide()
         self.mscp = SCP(fsutils.APP_DATA_PATH)
         self._udpwatch = None
         self.udp_fifo = queue.Queue()

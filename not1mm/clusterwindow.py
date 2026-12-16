@@ -17,6 +17,7 @@ from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QDockWidget
 
 from not1mm import fsutils
+from not1mm.lib import custom_options
 from not1mm.lib.i18n import load_ui
 from not1mm.lib.preferences import Preferences
 
@@ -82,9 +83,9 @@ class ClusterWindow(QDockWidget):
 
     def _auto_connect_cluster(self) -> None:
         """Automatically trigger the cluster Connect button after startup."""
-        # The window is now created at startup even when it is closed:
-        # only connect when the operator has it open.
-        if not self.isVisible():
+        # Settings -> Custom; and the window is created at startup even when
+        # it is closed: only connect when the operator has it open.
+        if not custom_options.get(self.pref, "cluster_autoconnect") or not self.isVisible():
             return
         from PyQt6.QtWidgets import QPushButton
         btn = getattr(self, "connectButton", None)

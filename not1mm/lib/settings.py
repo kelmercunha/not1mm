@@ -4,6 +4,7 @@ import logging
 
 from PyQt6 import QtWidgets
 
+from not1mm.lib import custom_options
 from not1mm.lib.i18n import available_languages, load_ui
 from not1mm.lib.preferences import Preferences
 
@@ -39,6 +40,7 @@ class Settings(QtWidgets.QDialog):
         else:
             self.devices = []
         self.setup()
+        custom_options.add_tab(self)
 
     def setup(self):
         """setup dialog"""
@@ -310,6 +312,7 @@ class Settings(QtWidgets.QDialog):
         )
 
         self.preference["sounddevice"] = self.sounddevice.currentText()
+        custom_options.save(self)
         self.preference["useqrz"] = self.useqrz_radioButton.isChecked()
         # self.preference["usehamdb"] = self.usehamdb_radioButton.isChecked()
         self.preference["usehamqth"] = self.usehamqth_radioButton.isChecked()

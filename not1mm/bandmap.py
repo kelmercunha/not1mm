@@ -16,6 +16,7 @@ from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import QDockWidget, QStyle
 
 from not1mm import fsutils
+from not1mm.lib import custom_options
 from not1mm.lib.ham_utility import band2banddef
 from not1mm.lib.i18n import load_ui
 from not1mm.lib.preferences import Preferences
@@ -650,14 +651,16 @@ class BandMapWindow(QDockWidget):
                 min_y = text_y + text.boundingRect().height() / 2
                 self.textItemList.append(text)
 
-    # Phone segments: spots below these frequencies are not shown.
-    MIN_SPOT_FREQ = {"20m": 14100.0, "15m": 21200.0, "10m": 28350.0}  # noqa: RUF012
+    # Settings -> Custom "bandmap_phone_only": spots below these are not shown.
+    MIN_SPOT_FREQ = {b: seg[0] for b, seg in custom_options.PHONE_SEGMENTS.items()}
 
     def _spot_is_visible(self, spot: dict) -> bool:
         """Whether the bandmap filters let this spot through."""
         if spot.get("callsign") == "CQ":
             return True  # your CQ frequency mark is never filtered out
-        min_freq = self.MIN_SPOT_FREQ.get(getattr(self.currentBand, "name", ""))
+        min_freq = None
+        if custom_options.get(self.settings, "bandmap_phone_only"):
+            min_freq = self.MIN_SPOT_FREQ.get(getattr(self.currentBand, "name", ""))
         freq = float(spot.get("freq", 0.0) or 0.0)
         if min_freq is not None and freq < min_freq:
             return False

@@ -829,6 +829,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.show_splash_msg("Reading preferences.")
         self.pref = Preferences.load()
+        chk = getattr(self, "chk_auto_spot_sp", None)
+        if chk is not None:  # created before the preferences were loaded
+            chk.setChecked(bool(self.pref.get("auto_spot_sp", False)))
 
         # Migrate legacy short-form band names ("160") to ADIF form ("160m")
         # so band_indicators_* dict lookups work.
@@ -2040,6 +2043,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # logger.debug("%s", f"{self.pref}")
         self.apply_preferences()
         self.voice_process.sounddevice = self.pref.get("sounddevice", "default")
+        chk = getattr(self, "chk_auto_spot_sp", None)
+        if chk is not None:  # Settings -> Custom also drives the checkbox
+            chk.setChecked(bool(self.pref.get("auto_spot_sp", False)))
 
         if self.pref.get("language", "en_US") != self.previous_language:
             install_language(app, self.pref.get("language", "en_US"))
@@ -2974,20 +2980,23 @@ class MainWindow(QtWidgets.QMainWindow):
             logger.debug("sp callframe: %s", err)
 
     def _spot_allowed_for_contest(self, spot: dict) -> bool:
-        """Allow only exact 10m, 15m, and 20m SSB frequency segments."""
+        """Settings -> Custom: keep only SSB spots in the phone segments.
+
+        With the option off (the default) every spot is accepted, as in
+        stock NOT1MM.
+        """
+        from not1mm.lib import custom_options
         from not1mm.lib.ham_utility import khz2banddef
         from not1mm.lib.spots import spot_mode
 
+        if not custom_options.get(self.pref, "cluster_ssb_only"):
+            return True
         try:
             freq = float(spot.get("freq", 0) or 0)
         except (ValueError, TypeError):
             return False
 
-        allowed_segments = {
-            "20m": (14100.0, 14350.0),
-            "15m": (21200.0, 21450.0),
-            "10m": (28350.0, 28800.0),
-        }
+        allowed_segments = custom_options.PHONE_SEGMENTS
 
         band_def = khz2banddef(freq, unknown_band=True)
         if not band_def or band_def.name not in allowed_segments:
@@ -3342,7 +3351,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         if event.key() == Qt.Key.Key_F1:
-            if event.modifiers() != Qt.KeyboardModifier.ShiftModifier:
+            from not1mm.lib import custom_options
+
+            shift = event.modifiers() == Qt.KeyboardModifier.ShiftModifier
+            if custom_options.get(self.pref, "f1_cq_without_shift"):
+                shift = not shift  # Settings -> Custom: F1 alone calls CQ
+            if shift:
                 self.set_running(True)
                 # self.make_button_blue(self.F1)
                 self.leftdot.show()
@@ -3424,9 +3438,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
             st_call = self._configured_spotter_call()
             tip = (
-                f"Spotar automaticamente QSOs em S&P no Cluster como {st_call}"
+                f"Spot S&P contacts on the cluster automatically as {st_call}"
                 if st_call
-                else "Spotar automaticamente QSOs em S&P (preencha Call em Station Settings)"
+                else "Spot S&P contacts on the cluster automatically (set Call in Station Settings)"
             )
 
             chk = getattr(frame, "_sp_autospot_chk", None)
@@ -3441,8 +3455,9 @@ class MainWindow(QtWidgets.QMainWindow):
             chk = QCheckBox("Spot S&&P", frame)
             chk.setObjectName("chk_auto_spot_sp")
             chk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            self.pref["auto_spot_sp"] = True
-            chk.setChecked(True)
+            from not1mm.lib import custom_options
+
+            chk.setChecked(bool(custom_options.get(self.pref, "auto_spot_sp")))
             chk.setToolTip(tip)
             f = chk.font()
             pt = f.pointSize()
@@ -3813,7 +3828,7 @@ class MainWindow(QtWidgets.QMainWindow):
             _want_spot = (
                 _chk_sp.isChecked()
                 if _chk_sp is not None
-                else bool(self.pref.get("auto_spot_sp", True))
+                else bool(self.pref.get("auto_spot_sp", False))
             )
             if _want_spot:
                 _st_call = self._configured_spotter_call()
