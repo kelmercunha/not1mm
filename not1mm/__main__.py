@@ -1027,10 +1027,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.show_splash_msg("Restoring window states.")
         self.settings = QSettings("K6GTE", "not1mm")
-        if self.settings.value("windowState") is not None:
-            self.restoreState(self.settings.value("windowState"))
+        # Geometry first, then the dock layout: restoring the layout into a
+        # window that is resized afterwards (e.g. maximized) redistributes the
+        # dock sizes, so the saved arrangement would not come back.
         if self.settings.value("geometry") is not None:
             self.restoreGeometry(self.settings.value("geometry"))
+        if self.settings.value("windowState") is not None:
+            self.restoreState(self.settings.value("windowState"))
+        splitter = getattr(self.log_window, "splitter", None)
+        if splitter is not None and self.settings.value("logwindow/splitter") is not None:
+            splitter.restoreState(self.settings.value("logwindow/splitter"))
+        # The window manager maximizes/places the window only after show();
+        # apply the dock sizes once more when the window has its final size.
+        QtCore.QTimer.singleShot(400, self._reapply_dock_layout)
 
         self.actionLog_Window.setChecked(self.pref.get("logwindow", False))
         if self.actionLog_Window.isChecked():
@@ -3045,6 +3054,18 @@ class MainWindow(QtWidgets.QMainWindow):
             self.setDarkMode(setdarkmode=scheme == Qt.ColorScheme.Dark)
         super().changeEvent(event)
 
+    def _reapply_dock_layout(self) -> None:
+        """Restore the dock layout again, keeping which docks are shown."""
+        state = self.settings.value("windowState")
+        if state is None:
+            return
+        docks = self.findChildren(QtWidgets.QDockWidget)
+        shown = {d: d.isVisible() for d in docks}
+        self.restoreState(state)
+        for dock, visible in shown.items():
+            if dock.isVisible() != visible:
+                dock.setVisible(visible)
+
     def closeEvent(self, _event: QCloseEvent) -> None:
         """
         Write window size and position to config file.
@@ -3064,6 +3085,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.main_window_closing = True
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("windowState", self.saveState())
+        splitter = getattr(self.log_window, "splitter", None)
+        if splitter is not None:
+            self.settings.setValue("logwindow/splitter", splitter.saveState())
         self.settings.sync()
 
         self._shutdown()

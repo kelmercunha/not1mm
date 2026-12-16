@@ -6,6 +6,7 @@ Class: ClusterWindow
 Purpose: Standalone dock widget for DX cluster traffic.
 """
 
+import html
 import logging
 import re
 from datetime import UTC, datetime
@@ -96,12 +97,17 @@ class ClusterWindow(QDockWidget):
         if btn is not None and btn.isEnabled() and "disconnect" not in btn.text().strip().lower():
             btn.click()
 
-    def append_message(self, message: str) -> None:
+    def append_message(self, message: str, bold: bool = False) -> None:
         sb = self.clusterOutput.verticalScrollBar()
         # tolerance of 4 px to account for overscroll/elastic scrolling
         at_bottom = sb.value() >= sb.maximum() - 4
 
-        self.clusterOutput.append(message)
+        # Every line sets its own weight: QTextEdit.append() would otherwise
+        # carry the bold of a sent command into all the lines after it.
+        weight = "bold" if bold else "normal"
+        self.clusterOutput.append(
+            f'<span style="font-weight:{weight}; white-space:pre">{html.escape(message)}</span>'
+        )
 
         if at_bottom:
             sb.setValue(sb.maximum())
@@ -177,7 +183,7 @@ class ClusterWindow(QDockWidget):
 
     def cluster_send(self, cmd: str) -> None:
         """Send a command to the cluster."""
-        self.append_message(f">>> <b>{cmd}</b>")
+        self.append_message(f">>> {cmd}", bold=True)
         tosend = bytes(cmd + "\r\n", encoding="ascii")
         logger.debug(f">>> {cmd}")
         if self.socket and self.socket.isOpen():
