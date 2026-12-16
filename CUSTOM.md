@@ -7,10 +7,11 @@ em **Settings → Custom**, desligada por padrão.
 ## Instalação (Linux, com pipx)
 
 ```bash
-pipx install "git+https://github.com/kelmercunha/not1mm.git@custom"
+pipx install "git+https://github.com/kelmercunha/not1mm.git"
 ```
 
-O `@custom` é obrigatório: a branch `master` deste repositório é o NOT1MM original.
+A branch principal deste repositório é a `custom`. A branch `master` é o NOT1MM
+original do K6GTE, sem mudanças.
 
 ## Sempre ativas (correções)
 
