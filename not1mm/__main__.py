@@ -2883,9 +2883,25 @@ class MainWindow(QtWidgets.QMainWindow):
         Green when it can be worked (click to fill the callsign), red when it
         is a dupe.  Also clears the inputs when the VFO moves 200 Hz or more
         away from where a typed callsign was entered.
+        Settings -> Custom "S&P: show the spotted station" turns it on.
         """
         try:
             import time
+
+            from not1mm.lib import custom_options
+
+            if not custom_options.get(self.pref, "sp_callframe"):
+                lbl = getattr(self, "CallSignTextLabel", None)
+                self._sp_callframe_call = ""
+                if (
+                    lbl is not None
+                    and getattr(self, "_sp_lbl_obj", None) is lbl
+                    and lbl.text() != self._orig_callsign_lbl_text
+                ):
+                    lbl.setText(self._orig_callsign_lbl_text)
+                    lbl.setStyleSheet(self._orig_callsign_lbl_style)
+                    lbl.unsetCursor()
+                return
 
             vfo = self.radio_state.get("vfoa", "")
             if vfo and hasattr(self, "callsign"):
@@ -2980,61 +2996,44 @@ class MainWindow(QtWidgets.QMainWindow):
             logger.debug("sp callframe: %s", err)
 
     def _spot_allowed_for_contest(self, spot: dict) -> bool:
-        """Settings -> Custom: keep only SSB spots in the phone segments.
+        """Settings -> Custom "Cluster: accept spots of mode".
 
-        With the option off (the default) every spot is accepted, as in
+        With the filter on, a spot is kept only when it is on a band of the
+        loaded contest and its mode is accepted (SSB, CW or SSB + CW; "Contest
+        mode" follows the contest).  Off (the default) keeps every spot, as in
         stock NOT1MM.
         """
         from not1mm.lib import custom_options
         from not1mm.lib.ham_utility import khz2banddef
-        from not1mm.lib.spots import spot_mode
 
-        if not custom_options.get(self.pref, "cluster_ssb_only"):
+        choice = custom_options.get(self.pref, "cluster_mode_filter")
+        if choice not in custom_options.MODE_FILTERS or choice == "off":
             return True
         try:
             freq = float(spot.get("freq", 0) or 0)
         except (ValueError, TypeError):
             return False
-
-        allowed_segments = custom_options.PHONE_SEGMENTS
-
         band_def = khz2banddef(freq, unknown_band=True)
-        if not band_def or band_def.name not in allowed_segments:
+        if not band_def or not band_def.band_mhz:
             return False
-
-        low, high = allowed_segments[band_def.name]
-        if not (low <= freq <= high):
-            return False
-
-        if self.contest is not None:
-            allowed_bands = getattr(self.contest, "Bands", None) or getattr(
-                self.contest, "bands", None
-            )
-            if allowed_bands:
-                matched_band = False
-                for b in allowed_bands:
-                    if isinstance(b, (int, float)) and abs(band_def.band_mhz - float(b)) < 0.01:
-                        matched_band = True
-                        break
-                    if str(b).strip().lower() in (
-                        str(band_def.name).lower(),
-                        str(band_def.band_mhz).lower(),
-                    ):
-                        matched_band = True
-                        break
-                if not matched_band:
-                    return False
-
-        comment = str(spot.get("comment", "") or "").upper()
-        non_ssb_tags = ("FT8", "FT4", "CW", "RTTY", "PSK", "JS8", "SSTV", "JT65", "JT9", "DIGI", "DATA", "MSK144")
-        if any(tag in comment for tag in non_ssb_tags):
-            return False
-
-        detected_mode = str(spot_mode(spot, "") or "").upper()
-        if detected_mode and detected_mode not in ("SSB", "USB", "LSB", "PHONE"):
-            return False
-
-        return True
+        allowed_bands = getattr(self.contest, "Bands", None) if self.contest else None
+        if allowed_bands:
+            ok = False
+            for b in allowed_bands:
+                if isinstance(b, (int, float)) and abs(band_def.band_mhz - float(b)) < 0.01:
+                    ok = True
+                elif str(b).strip().lower() in (
+                    str(band_def.name).lower(),
+                    str(band_def.band_mhz).lower(),
+                ):
+                    ok = True
+                if ok:
+                    break
+            if not ok:
+                return False
+        return custom_options.mode_allowed(
+            spot, custom_options.filter_modes(choice, self.contest)
+        )
 
     def set_band_indicator(self, band: str) -> None:
         """

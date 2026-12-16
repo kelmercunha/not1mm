@@ -315,9 +315,11 @@ class BandMapWindow(QDockWidget):
                 spots = self.spots.getspotsinband(
                     self.currentBand.start, self.rx_freq + SAME_FREQ
                 )[::-1]
-            # Skip the dupes and the spots hidden by the bandmap filters.
+            # Skip the dupes; with Settings -> Custom "Arrow keys jump only to
+            # spots shown", also the spots the bandmap filters hide.
+            follow = custom_options.get(self.settings, "nav_follows_filters")
             for spot in self.spots_after(spots, packet.get("call", "")):
-                if not spot.get("IsDupe") and self._spot_is_visible(spot):
+                if not spot.get("IsDupe") and (not follow or self._spot_is_visible(spot)):
                     self.tune_to_spot(spot)
                     break
             return
@@ -651,19 +653,20 @@ class BandMapWindow(QDockWidget):
                 min_y = text_y + text.boundingRect().height() / 2
                 self.textItemList.append(text)
 
-    # Settings -> Custom "bandmap_phone_only": spots below these are not shown.
-    MIN_SPOT_FREQ = {b: seg[0] for b, seg in custom_options.PHONE_SEGMENTS.items()}
+    def _contest(self):
+        main = getattr(self.spots, "main_window", None)
+        return getattr(main, "contest", None)
 
     def _spot_is_visible(self, spot: dict) -> bool:
         """Whether the bandmap filters let this spot through."""
         if spot.get("callsign") == "CQ":
             return True  # your CQ frequency mark is never filtered out
-        min_freq = None
-        if custom_options.get(self.settings, "bandmap_phone_only"):
-            min_freq = self.MIN_SPOT_FREQ.get(getattr(self.currentBand, "name", ""))
-        freq = float(spot.get("freq", 0.0) or 0.0)
-        if min_freq is not None and freq < min_freq:
-            return False
+        if custom_options.get(self.settings, "bandmap_hide_other_modes"):
+            # Settings -> Custom: SSB contest hides CW and digital, CW contest
+            # hides SSB and digital, a mixed contest hides digital only.
+            modes = custom_options.contest_modes(self._contest())
+            if not custom_options.mode_allowed(spot, modes):
+                return False
         worked = bool(spot.get("IsDupe"))
         is_mult = any(spot.get(f"IsMultiplier{n}") for n in (1, 2, 3))
         if self.settings.get("bandmap_only_mults", False) and (not is_mult or worked):

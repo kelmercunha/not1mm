@@ -36,7 +36,6 @@ def _bandmap(spots, rx_freq):
             name="40m", band_mhz=7.0, start=7000.0, end=7300.0
         ),
         settings={},
-        MIN_SPOT_FREQ=BandMapWindow.MIN_SPOT_FREQ,
         tuned=[],
     )
     for name in (
